@@ -1644,8 +1644,8 @@ function ChatPanel(): ReactElement {
             : <ChatMessageView key={index} anchorIndex={index} role={message.role} content={message.content} images={message.images} files={message.files} steps={message.steps} segments={message.segments} usage={message.usage} model={message.model} status={message.status} trace={message.trace} completedAt={message.completedAt} onRewind={message.role === 'user' ? () => rewindConversation(index) : undefined} onFork={message.role === 'user' ? () => forkConversation(index) : undefined} onEditResend={message.role === 'user' ? (text) => editAndResend(index, text) : undefined} rewindDisabled={pending} />)}
           {pending && <StreamingBubble />}
         </div>
-        {scrolledUp && <button type="button" className="chat-scroll-bottom" onClick={scrollToBottom}>回到底部 ↓</button>}
         </div>
+        {scrolledUp && <button type="button" className="chat-scroll-bottom" onClick={scrollToBottom}>回到底部 ↓</button>}
         {error && <div className="chat-error" role="alert"><span>{error}</span><span className="chat-failure-actions"><button type="button" onClick={retry}>重试</button><button type="button" onClick={() => { setDraft((current) => current ? `${current}\n\n请换一种方案继续处理，先只给出计划并说明风险，不要重复刚才失败的操作。` : '请换一种方案继续处理，先只给出计划并说明风险，不要重复刚才失败的操作。'); composerRef.current?.focus(); }}>换方案</button><button type="button" onClick={() => { setOption('permission', 'strict'); setDraft((current) => current ? `${current}\n\n请在每次文件写入前等待我的审批，并先说明修改方案。` : '请在每次文件写入前等待我的审批，并先说明修改方案。'); composerRef.current?.focus(); }}>转人工审批</button></span></div>}
         {folderError && <p className="chat-error">{folderError}</p>}
         {sessionInfoOpen && active && <SessionInfoPanel
