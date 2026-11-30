@@ -190,6 +190,23 @@ test('list_dir returns workspace entries and read_file returns directory listing
   await assert.rejects(async () => listTool.execute({ path: '..' }), /outside|escape|workspace/i);
 });
 
+test('read_file paginates by whole lines so the continuation offset never skips content', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'hiero-page-'));
+  const lines = Array.from({ length: 40 }, (_, i) => `line-${i + 1}-${'x'.repeat(1000)}`);
+  await writeFile(join(workDir, 'big.txt'), lines.join('\n'), 'utf8');
+  const readTool = createReadFileTool(workDir);
+  const seen: string[] = [];
+  let offset = 1;
+  for (let guard = 0; guard < 20 && offset > 0; guard++) {
+    const { content } = await readTool.execute({ path: 'big.txt', offset, limit: 500 });
+    const hint = content.match(/continue with offset=(\d+)\]$/);
+    const body = content.replace(/\n\[[^\]]*\]$/, '');
+    seen.push(...body.split('\n'));
+    offset = hint ? Number(hint[1]) : 0;
+  }
+  assert.deepEqual(seen, lines);
+});
+
 test('read_file tool rejects paths outside the workspace', async () => {
   const server = createServer((req, res) => {
     let body = '';

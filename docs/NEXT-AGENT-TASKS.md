@@ -62,7 +62,7 @@
 
 1. **【已完成】修复计划状态残留（小）**：`frontend/src/App.tsx` 的 CHAT_CANCELLED、CHAT_UNKNOWN、CHAT_ERROR 与完成路径现在都会把 `plan` 置空。已验证：`frontend` 下 `tsc --noEmit` 与 `npm run build` 通过。**未补界面状态测试或 e2e 检查**，仍为缺口。提交 `9e3d2b7`，未推送。
 2. **【已完成】循环级 steer 单测（小）**：新增 `test/chat-steer-loop.test.ts`。它用本地模拟模型服务，在第一次模型请求进行中排队补充，断言第二次请求包含补充文本，并发出 `CHAT_STEER_APPLIED`。已验证：`node --test dist/test/chat-steer-loop.test.js` 通过；`chat-steer` 与 `chat-tools` 共 8/8 通过。提交 `9e3d2b7`，未推送。
-   - 既有问题（未处理）：`test/chat-steer.test.ts` 注释存在编码错误（UTF-8 被按 GBK 解码），建议单独提交修复。
+   - 既有问题（已核实，无需处理）：`test/chat-steer.test.ts` 经逐字节检查为**合法 UTF-8**（无 UTF-8 BOM、无 NUL 字节、无 GBK 序列），文档中"编码错误"的旧声明不准确，已更正。该文件无需修改。
 3. **【已完成】计划可编辑（中）**：后端在首次发布时分配稳定步骤 ID（`s1`、`s2`…，同一运行内不复用）；模型按相同标题重发布时保留原 ID。用户编辑（`chat_steer` 携带 `plan`）整体替换计划，经 steer 队列在下一次模型调用前注入，并在对话中说明“用户修改了计划”。前端计划区提供编辑（标题、状态、删除、添加），运行结束后不可编辑。依据 P1（arXiv 2410.00079）§3.2：用户在步骤等待期间干预，系统把输入并入轨迹。已验证：`node --test dist/test/chat-plan.test.js dist/test/chat-steer-loop.test.js` 共 7/7 通过；`frontend` 下 `tsc --noEmit` 与 `npm run build` 通过。**未验证**：真实模型是否遵循标题匹配以保留 ID；编辑 UI 未做浏览器 e2e。提交 `7a354a6`（已推送）。
 4. **DAG 路径的 steer 注入（中）**：【设计，代码未改】当前 steer 只在 `runChat`（线性聊天循环）中生效。DAG 路径（`src/agent-workflow.ts` 的 `execDag` 约 200–230 行，`src/agent-executor.ts` 的 `exec()` 约 85–134 行，`src/plan-dag.ts` 的 `runPlanDag` 约 60–90 行）没有注入点。方案：把队列按节点分派；在每个节点开始 `exec()` 前、以及 `stepVerifier` 判定后，把未消费的补充合并进该节点的输入。已在运行中的节点不改动。依据 P1 §3.2：补充属于“下一次调用”的输入。
 5. **执行区中断与纠正（中）【设计，代码未改】**：现有 Stop 取消整轮。新语义“暂停并纠正后继续”：中断当前模型请求或工具调用，把纠正作为 steer 注入，然后从同一计划步骤恢复。与取消的区别是：取消不保留上下文，暂停保留运行状态。需先确认是否能中止进行中的模型请求（目前 steer 不打断在途请求，见 §6 第 3 条的说明）。

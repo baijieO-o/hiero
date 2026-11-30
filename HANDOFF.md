@@ -102,6 +102,8 @@ Set-Location frontend; npm run dev   # 前端
 - create-hiero 当前发布为 0.1.0，模板已同步但**未发布**，需用户确认。
 - `write_file` 的效果为 `workspace`，类别规则 `write` 默认为 `ask`，标准模式下需要审批；设为 `auto` 才免审批（`src/tool-category-policy.ts`）。
 - 标准模式下 git 只读子命令的路径检查只做字符串层面，不能防御符号链接。
+- 源代码管理（工作菜单 → 源代码管理，`src/git-service.ts`、`frontend/src/git-panel.tsx`）：已在浏览器验证状态列表与“生成提交说明”（生成结果为模型输出，未经人工审阅）。提交与推送到 GitHub 尚未在真实仓库验证。
+- 审查修复（未推送）：工具调用 ID 重放防护（同 ID 参数变化不重放）；断点恢复时补齐未完成工具调用的占位结果；计划编号不复用；`git branch` 写操作识别；`read_file` 的 offset/limit 已对模型声明，分页按整行。`npm test` 全量运行过慢且 `test/chat-tools.test.ts` 疑似挂起，尚未定位。
 - 只配置一个令牌时，429 会冷却 60 秒，连续对话容易触发 `MOD-003`。这是限流，不是压缩逻辑错误。
 
 ## 7. 关键文件

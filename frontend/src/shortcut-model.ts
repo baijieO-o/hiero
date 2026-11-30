@@ -1,4 +1,4 @@
-export type ShortcutAction = 'newChat' | 'focusCommand' | 'focusChatInput' | 'toggleRail' | 'openSettings' | 'openDocs';
+export type ShortcutAction = 'newChat' | 'focusCommand' | 'focusChatInput' | 'toggleMenu' | 'openSettings' | 'openDocs';
 
 export interface ShortcutBinding {
   action: ShortcutAction;
@@ -11,7 +11,7 @@ export const SHORTCUTS: readonly ShortcutBinding[] = [
   { action: 'newChat', key: 'Ctrl+Shift+Y', label: '新建对话' },
   { action: 'focusChatInput', key: 'Ctrl+Shift+L', label: '聚焦对话输入框' },
   { action: 'focusCommand', key: 'Ctrl+Shift+P', label: '聚焦命令栏' },
-  { action: 'toggleRail', key: 'Ctrl+Shift+E', label: '显示/隐藏快捷栏' },
+  { action: 'toggleMenu', key: 'Ctrl+Shift+E', label: '展开/收起顶部菜单' },
   { action: 'openSettings', key: 'Ctrl+Shift+,', label: '打开设置' },
   { action: 'openDocs', key: 'Ctrl+Shift+U', label: '打开文档' },
 ];

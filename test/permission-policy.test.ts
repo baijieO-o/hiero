@@ -1,4 +1,4 @@
-import { strict as assert } from 'node:assert';
+﻿import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { checkCommandPolicy, parsePermissionMode } from '../src/permission-policy.js';
 
@@ -41,4 +41,14 @@ test('standard mode rejects path arguments outside the workspace', () => {
 
 test('auto mode allows any command', () => {
   assert.equal(checkCommandPolicy('rm -rf build', 'auto').allowed, true);
+});
+
+test('standard mode allows only listing git branches', () => {
+  assert.equal(checkCommandPolicy('git branch', 'standard').allowed, true);
+  assert.equal(checkCommandPolicy('git branch --list hiero/*', 'standard').allowed, true);
+  assert.equal(checkCommandPolicy('git branch -a -v', 'standard').allowed, true);
+  assert.equal(checkCommandPolicy('git branch new-name', 'standard').allowed, false);
+  assert.equal(checkCommandPolicy('git branch -D existing-name', 'standard').allowed, false);
+  assert.equal(checkCommandPolicy('git branch -m old new', 'standard').allowed, false);
+  assert.equal(checkCommandPolicy('git branch --set-upstream-to=origin/main', 'standard').allowed, false);
 });

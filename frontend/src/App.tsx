@@ -15,6 +15,7 @@ import { AskUserDialog, type AskUserRequest } from './ask-user-dialog';
 import { DocsCenter } from './docs-center';
 import { DiffPanel, requestWorktreeAction } from './diff-panel';
 import { ProcessPanel } from './process-panel';
+import { GitPanel } from './git-panel';
 import { UsagePanel } from './usage-panel';
 import { PanelHeader } from './panel-header';
 import { chatModelOptions, readStoredDefaultModel, readStoredModelCatalog } from './model-catalog-store';
@@ -29,6 +30,7 @@ import { SkillsBuffer } from './skills-panel';
 import { FileManagerBuffer, requestOpenFile, setOpenPanelHandler } from './file-manager-panel';
 import { TerminalBuffer } from './terminal-panel';
 import { TaskList } from './task-list';
+import { HieroLogo } from './hiero-logo';
 
 import { MAX_TEXT_PREVIEW_BYTES, classifyFile, folderNameFromEntry } from './dropped-files';
 import { FileRefChip, FilePreviewDialog, type DroppedFileRef } from './file-ref';
@@ -38,7 +40,7 @@ import { shortcutFromEvent, type ShortcutAction } from './shortcut-model';
 
 type RuntimeMessage = RuntimeSocketMessage;
 
-type PanelKind = 'chat' | 'debug' | 'settings' | 'schedules' | 'browser' | 'terminal' | 'files' | 'skills' | 'memory' | 'docs' | 'diff' | 'usage' | 'process' | 'blank';
+type PanelKind = 'chat' | 'debug' | 'settings' | 'schedules' | 'browser' | 'terminal' | 'files' | 'skills' | 'memory' | 'docs' | 'diff' | 'git' | 'usage' | 'process' | 'blank';
 
 const PANEL_TITLES: Record<PanelKind, string> = {
   chat: '对话',
@@ -52,6 +54,7 @@ const PANEL_TITLES: Record<PanelKind, string> = {
   memory: '记忆',
   docs: '文档',
   diff: '变更审阅',
+  git: '源代码管理',
   usage: '成本 / 用量',
   process: '后台进程',
   blank: '空缓存窗口',
@@ -59,15 +62,19 @@ const PANEL_TITLES: Record<PanelKind, string> = {
 
 const PANEL_KINDS = Object.keys(PANEL_TITLES).filter((kind) => kind !== 'blank') as PanelKind[];
 
-const HIDDEN_RAIL_KINDS: PanelKind[] = ['docs'];
 // 单例面板：同一工作区只保留一个，重复打开时切换到已有面板
-const SINGLETON_PANEL_KINDS = new Set<PanelKind>(['memory', 'skills', 'usage', 'schedules', 'process', 'debug', 'settings', 'diff']);
-// 按常用度排序：越常用越靠前
-const RAIL_ORDER: PanelKind[] = ['chat', 'terminal', 'files', 'browser', 'diff', 'skills', 'memory', 'schedules', 'process', 'usage', 'debug', 'settings'];
-const RAIL_KINDS = [
-  ...RAIL_ORDER.filter((kind) => PANEL_KINDS.includes(kind) && !HIDDEN_RAIL_KINDS.includes(kind)),
-  ...PANEL_KINDS.filter((kind) => !RAIL_ORDER.includes(kind) && !HIDDEN_RAIL_KINDS.includes(kind)),
+const SINGLETON_PANEL_KINDS = new Set<PanelKind>(['memory', 'skills', 'usage', 'schedules', 'process', 'debug', 'settings', 'diff', 'git']);
+// 顶部菜单分组：工作（日常交互）、资源（技能与记忆）、系统（用量与调试设置）；文档与布局单独放在布局组
+const MENU_GROUPS: { title: string; kinds: PanelKind[] }[] = [
+ { title: '工作', kinds: ['chat', 'terminal', 'files', 'browser', 'diff', 'git'] },
+ { title: '资源', kinds: ['skills', 'memory', 'schedules', 'process'] },
+ { title: '系统', kinds: ['usage', 'debug', 'settings'] },
 ];
+const MENU_GROUPED_KINDS = new Set<PanelKind>(MENU_GROUPS.flatMap((group) => group.kinds));
+const MENU_GROUPS_RESOLVED = [
+ ...MENU_GROUPS.map((group) => ({ title: group.title, kinds: group.kinds.filter((kind) => PANEL_KINDS.includes(kind)) })),
+ { title: '其他', kinds: PANEL_KINDS.filter((kind) => !MENU_GROUPED_KINDS.has(kind) && kind !== 'docs') },
+].filter((group) => group.kinds.length > 0);
 
 const DEFAULT_SCREEN = '默认';
 
@@ -340,6 +347,8 @@ interface Conversation {
   /** Summary of messages[0..compactedUpTo); later requests send the summary plus the messages after it. */
   compactedSummary?: string;
   compactedUpTo?: number;
+  /** 'auto' titles come from the first message or the title model; 'manual' ones come from a rename and are never replaced. */
+  titleSource?: 'auto' | 'manual';
   /** Pinned conversations list first, in the order they were pinned. */
   pinnedAt?: number;
 }
@@ -359,9 +368,9 @@ export interface ChatOptions {
   workspace: string;
 }
 
-// 热边：鼠标距窗口左边缘多少像素内触发展开；离开侧栏后延迟收起，避免抖动。
-const HOT_EDGE_PX = 8;
-const HOT_EDGE_HIDE_DELAY_MS = 300;
+// 顶部菜单：鼠标距窗口顶边多少像素内触发展开；离开菜单后延迟收起，避免抖动。
+const HOT_EDGE_PX = 6;
+const HOT_EDGE_HIDE_DELAY_MS = 400;
 const TIMESTAMP_IDLE_HIDE_MS = 1500;
 
 interface ChatState {
@@ -518,9 +527,26 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     return message;
   };
   /** Usage and compaction requests are independent of chat turns, so they are matched by request id here. */
-  const sideRequests = new Map<string, { kind: 'usage' | 'compact'; conversationId: string }>();
+  const sideRequests = new Map<string, { kind: 'usage' | 'compact' | 'title'; conversationId: string }>();
   const updateConversation = (id: string, change: (conv: Conversation) => Conversation) =>
     set((state) => ({ conversations: state.conversations.map((conv) => (conv.id === id ? change(conv) : conv)) }));
+  /** AI titles are requested at most once per conversation, after its first exchange, and only while the title is not manual. */
+  const titleRequested = new Set<string>();
+  const requestConversationTitle = (conversationId: string, assistantText: string) => {
+    if (titleRequested.has(conversationId)) return;
+    const state = get();
+    const conversation = state.conversations.find((conv) => conv.id === conversationId);
+    if (!conversation || conversation.titleSource === 'manual') return;
+    const userText = conversation.messages.find((message) => message.role === 'user')?.content ?? '';
+    if (!userText.trim() || !assistantText.trim()) return;
+    titleRequested.add(conversationId);
+    const requestId = `title-${Date.now()}`;
+    sideRequests.set(requestId, { kind: 'title', conversationId });
+    const payload = JSON.stringify({ type: 'chat_title', request_id: requestId, user_text: userText, assistant_text: assistantText, workspace: state.options.workspace });
+    const target = ensureSocket();
+    if (target.readyState === WebSocket.OPEN) target.send(payload);
+    else target.addEventListener('open', () => target.send(payload), { once: true });
+  };
   const handleSideChannel = (message: RuntimeMessage) => {
     const requestId = typeof message.payload?.request_id === 'string' ? message.payload.request_id : '';
     const pending = sideRequests.get(requestId);
@@ -529,6 +555,12 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     if (message.type === 'CHAT_USAGE') {
       const usage = parseContextUsage(message.payload?.usage);
       if (usage) set((state) => ({ contextUsage: { ...state.contextUsage, [pending.conversationId]: usage } }));
+      return;
+    }
+    if (message.type === 'CHAT_TITLED') {
+      const title = typeof message.payload?.title === 'string' ? message.payload.title.trim() : '';
+      // The conversation may have been renamed while the request was in flight; a manual title always wins.
+      if (title) updateConversation(pending.conversationId, (conv) => (conv.titleSource === 'manual' ? conv : { ...conv, title, titleSource: 'auto' }));
       return;
     }
     set({ compacting: false });
@@ -553,7 +585,7 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     next.onmessage = (event) => {
       let message: RuntimeMessage;
       try { message = JSON.parse(String(event.data)) as RuntimeMessage; } catch { return; }
-      if (message.type === 'CHAT_USAGE' || message.type === 'CHAT_COMPACTED') {
+      if (message.type === 'CHAT_USAGE' || message.type === 'CHAT_COMPACTED' || message.type === 'CHAT_TITLED') {
         handleSideChannel(message);
         return;
       }
@@ -616,6 +648,7 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
         activeRequest = null;
         writeActiveRequest(null);
         set({ pending: false, streamingSegments: [], steers: [], plan: [], error: null });
+        requestConversationTitle(conversationId, replied ?? finished.content);
       } else if (message.type === 'CHAT_PLAN') {
         set({ plan: parsePlanSteps(message.payload?.steps) });
       } else if (message.type === 'CHAT_STEER_APPLIED' || message.type === 'CHAT_STEER_REJECTED') {
@@ -748,7 +781,7 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     selectConversation: (id) => { if (!get().pending) set({ activeId: id, error: null }); },
     renameConversation: (id, title) => {
       const trimmed = title.trim();
-      if (trimmed) updateConversation(id, (conv) => ({ ...conv, title: trimmed }));
+      if (trimmed) updateConversation(id, (conv) => ({ ...conv, title: trimmed, titleSource: 'manual' }));
     },
     deleteConversation: (id) => get().deleteConversations([id]),
     deleteConversations: (ids) => {
@@ -828,7 +861,8 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
       updateConversation(conversation.id, (conv) => ({
         ...conv,
         messages: [...conv.messages, message],
-        title: conv.messages.length === 0 ? (trimmed || '图片消息').slice(0, 20) : conv.title,
+        title: conv.messages.length === 0 ? (conv.title && conv.title !== '新对话' ? conv.title : (Array.from(trimmed).slice(0, 16).join('') || '新对话')) : conv.title,
+        titleSource: conv.titleSource ?? 'auto',
         updatedAt: Date.now(),
       }));
       pendingFiles = [];
@@ -1342,6 +1376,13 @@ function ChatPanel(): ReactElement {
     const saved = Number(localStorage.getItem('hiero-chat-sidebar-width'));
     return Number.isFinite(saved) && saved >= 120 ? saved : 200;
   });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => localStorage.getItem('hiero-chat-sidebar-collapsed') === '1');
+  const toggleSidebarCollapsed = (): void => {
+    setSidebarCollapsed((value) => {
+      localStorage.setItem('hiero-chat-sidebar-collapsed', value ? '0' : '1');
+      return !value;
+    });
+  };
   const startSidebarResize = (event: ReactPointerEvent<HTMLDivElement>): void => {
     event.preventDefault();
     const startX = event.clientX;
@@ -1558,8 +1599,8 @@ function ChatPanel(): ReactElement {
   };
   const sessionUsage = summarizeSessionUsage(messages);
   return <section className="panel-content chat-panel">
-    <div className="chat-layout" style={{ gridTemplateColumns: `${sidebarWidth}px 6px minmax(0, 1fr)` }}>
-      <aside className="chat-sidebar">
+    <div className={sidebarCollapsed ? 'chat-layout chat-layout-collapsed' : 'chat-layout'} style={{ gridTemplateColumns: sidebarCollapsed ? '0 0 minmax(0, 1fr)' : `${sidebarWidth}px 6px minmax(0, 1fr)` }}>
+      <aside className="chat-sidebar" aria-hidden={sidebarCollapsed || undefined} inert={sidebarCollapsed}>
         {selectMode
           ? <div className="chat-select-header"><strong>选择对话</strong><button type="button" className="chat-icon-button" aria-label="退出多选" title="退出多选" onClick={exitSelectMode}>✕</button></div>
           : <div className="chat-sidebar-top">
@@ -1603,9 +1644,15 @@ function ChatPanel(): ReactElement {
           </div>
         </div>}
       </aside>
-      <div className="chat-splitter" role="separator" aria-orientation="vertical" aria-label="调整对话侧栏宽度" onPointerDown={startSidebarResize} />
+      <div className="chat-splitter" role="separator" aria-orientation="vertical" aria-label="调整对话侧栏宽度" hidden={sidebarCollapsed} onPointerDown={startSidebarResize} />
       <div className="chat-main">
         <div className="chat-title-row" onContextMenu={(event) => { if (active) openMenu(event, active.id); }}>
+          {!sidebarCollapsed && <button className="chat-icon-button" type="button" aria-label="收起对话侧栏" title="收起对话侧栏" onClick={toggleSidebarCollapsed}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
+          </button>}
+          {sidebarCollapsed && <button className="chat-icon-button" type="button" aria-label="展开对话侧栏" title="展开对话侧栏" onClick={toggleSidebarCollapsed}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
+          </button>}
           <header className="panel-header"><span className="eyebrow">对话</span><h2>{active?.title ?? '新对话'}</h2></header>
           {active && <div className="chat-title-actions">
             <button className="chat-icon-button" type="button" title="跳转到消息" aria-label="跳转到消息" aria-expanded={jumpOpen} onClick={() => setJumpOpen((open) => !open)} disabled={!messages.some((m) => m.role === 'user')}>
@@ -1633,6 +1680,7 @@ function ChatPanel(): ReactElement {
         <div className="chat-log-wrap">
         <div className="chat-log" ref={logRef}>
           {messages.length === 0 && !pending && <div className="chat-empty">
+            <HieroLogo />
             <p className="chat-empty-hint">{sendKey === 'mod-enter' ? '输入问题开始对话。Ctrl/Cmd+Enter 发送，Enter 换行。' : '输入问题开始对话。Enter 发送，Shift+Enter 换行。'}</p>
             <p className="chat-empty-capability">我可以读写工作区文件、运行命令、搜索网页，并协助规划与审查代码。</p>
             <div className="chat-suggestions">
@@ -2149,12 +2197,17 @@ function FileManagerPanelHost(): ReactElement {
   return <FileManagerBuffer workspaceRoot={workspaceRoot} />;
 }
 
+function GitPanelHost(): ReactElement {
+  const workspace = useChatStore((state) => state.options.workspace.trim());
+  return workspace ? <GitPanel workspace={workspace} /> : <p className="git-empty">请先在对话中选择项目文件夹。</p>;
+}
+
 function MemoryPanelHost(): ReactElement {
   const workspaceRoot = useWorkspaceStore((state) => state.roots[state.activeScreen] || undefined);
   return <MemoryBuffer workspaceRoot={workspaceRoot} />;
 }
 
-const panelComponents = { chat: ChatPanel, debug: DebugConsole, settings: SettingsBuffer, schedules: () => <Suspense fallback={null}><LazySchedulesPanel wsUrl={RUNTIME_WS_URL} /></Suspense>, browser: BrowserBuffer, terminal: TerminalPanelHost, files: FileManagerPanelHost, skills: SkillsBuffer, memory: MemoryPanelHost, docs: DocsCenter, diff: DiffPanel, usage: UsagePanelHost, process: ProcessPanel, blank: BlankBuffer };
+const panelComponents = { chat: ChatPanel, debug: DebugConsole, settings: SettingsBuffer, schedules: () => <Suspense fallback={null}><LazySchedulesPanel wsUrl={RUNTIME_WS_URL} /></Suspense>, browser: BrowserBuffer, terminal: TerminalPanelHost, files: FileManagerPanelHost, skills: SkillsBuffer, memory: MemoryPanelHost, docs: DocsCenter, diff: DiffPanel, git: GitPanelHost, usage: UsagePanelHost, process: ProcessPanel, blank: BlankBuffer };
 
 function GroupHeaderActions({ api, containerApi, group }: IDockviewHeaderActionsProps): ReactElement {
   const [maximized, setMaximized] = useState(() => api.isMaximized());
@@ -2237,40 +2290,45 @@ function App(): ReactElement {
   const [screenDraft, setScreenDraft] = useState('');
   const hotEdgeSidebar = usePreferences((state) => state.values.hotEdgeSidebar);
   const layoutMode = usePreferences((state) => state.values.layoutMode);
-  const [railOpen, setRailOpen] = useState(() => !usePreferences.getState().values.hotEdgeSidebar);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [runtimeConnected, setRuntimeConnected] = useState(false);
   useEffect(() => runtimeSocketFor(RUNTIME_WS_URL).onStatus(setRuntimeConnected), []);
-  const railHideTimer = useRef<number | undefined>(undefined);
-  const railPinned = useRef(false);
+  const menuHideTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (!hotEdgeSidebar) {
-      setRailOpen(true);
-      return;
-    }
-    setRailOpen(false);
-    railPinned.current = false;
+    setMenuOpen(false);
+    if (!hotEdgeSidebar) return;
     const onMove = (event: PointerEvent): void => {
-      if (event.clientX <= HOT_EDGE_PX) {
-        window.clearTimeout(railHideTimer.current);
-        setRailOpen(true);
+      if (event.clientY <= HOT_EDGE_PX) {
+        window.clearTimeout(menuHideTimer.current);
+        setMenuOpen(true);
+      } else if (!(event.target as Element | null)?.closest?.('.topbar, .menu-toggle')) {
+        scheduleHideMenu();
       }
     };
+    const onLeaveWindow = (event: MouseEvent): void => {
+      if (!event.relatedTarget) scheduleHideMenu();
+    };
     window.addEventListener('pointermove', onMove);
+    document.addEventListener('mouseout', onLeaveWindow);
     return () => {
       window.removeEventListener('pointermove', onMove);
-      window.clearTimeout(railHideTimer.current);
+      document.removeEventListener('mouseout', onLeaveWindow);
+      window.clearTimeout(menuHideTimer.current);
     };
   }, [hotEdgeSidebar]);
-  const scheduleHideRail = (): void => {
-    if (!hotEdgeSidebar || railPinned.current) return;
-    window.clearTimeout(railHideTimer.current);
-    railHideTimer.current = window.setTimeout(() => setRailOpen(false), HOT_EDGE_HIDE_DELAY_MS);
+  const scheduleHideMenu = (): void => {
+    if (!hotEdgeSidebar) return;
+    window.clearTimeout(menuHideTimer.current);
+    menuHideTimer.current = window.setTimeout(() => setMenuOpen(false), HOT_EDGE_HIDE_DELAY_MS);
   };
-  const keepRailOpen = (): void => window.clearTimeout(railHideTimer.current);
-  const toggleRail = (): void => {
-    railPinned.current = true;
-    window.clearTimeout(railHideTimer.current);
-    setRailOpen((open) => !open);
+  const keepMenuOpen = (): void => window.clearTimeout(menuHideTimer.current);
+  const toggleMenu = (): void => {
+    window.clearTimeout(menuHideTimer.current);
+    setMenuOpen((open) => !open);
+  };
+  const runMenuItem = (kind: PanelKind): void => {
+    openBuffer(kind);
+    if (hotEdgeSidebar) setMenuOpen(false);
   };
 
   const openBuffer = (kind: PanelKind) => {
@@ -2318,8 +2376,8 @@ function App(): ReactElement {
       case 'focusCommand':
         document.querySelector<HTMLInputElement>('.command-bar input')?.focus();
         return;
-      case 'toggleRail':
-        toggleRail();
+      case 'toggleMenu':
+        toggleMenu();
         return;
       case 'openSettings':
         if (api) openBuffer('settings');
@@ -2440,7 +2498,8 @@ function App(): ReactElement {
     <ApprovalModal />
     <AskUserModal />
     <UpdateBanner />
-    <header className="topbar">
+    <button type="button" className={`menu-toggle ${menuOpen ? 'open' : ''}`} aria-expanded={menuOpen} onClick={toggleMenu}>{menuOpen ? '收起菜单' : '菜单'}</button>
+    <header className={`topbar ${menuOpen ? 'open' : 'collapsed'}`} onPointerEnter={keepMenuOpen} onPointerLeave={scheduleHideMenu} aria-hidden={!menuOpen}>
       <div className="brand"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /><span>HIERO</span></div>
       <nav className="screen-tabs" aria-label="工作区">
         {Object.keys(screens).map((name) => <span key={name} className={`screen-tab-wrap ${name === activeScreen ? 'active' : ''}`}>
@@ -2449,14 +2508,21 @@ function App(): ReactElement {
         </span>)}
         <form className="screen-add" onSubmit={(event) => { event.preventDefault(); onCreateScreen(); }}><input value={screenDraft} onChange={(event) => setScreenDraft(event.target.value)} placeholder="新工作区" aria-label="新工作区名称" /></form>
       </nav>
-      <span className="topbar-meta"><button type="button" className="layout-reset" onClick={() => openBuffer('docs')}>文档</button><button type="button" className="layout-reset" onClick={onResetLayout}>重置布局</button> 个人 Agent 工作台 <span className={`live-pill ${runtimeConnected ? 'online' : 'offline'}`} role="status" aria-live="polite"><b /> {runtimeConnected ? '在线' : '离线'}</span></span>
+      <nav className="topbar-menu" aria-label="快捷入口">
+        {MENU_GROUPS_RESOLVED.map((group) => <section key={group.title} className="menu-group">
+          <h3 className="menu-group-title">{group.title}</h3>
+          {group.kinds.map((kind) => <button key={kind} type="button" className="menu-item" onClick={() => runMenuItem(kind)}>{PANEL_TITLES[kind]}</button>)}
+        </section>)}
+        <section className="menu-group">
+          <h3 className="menu-group-title">布局</h3>
+          <button type="button" className="menu-item" onClick={() => openBuffer('docs')}>文档</button>
+          <button type="button" className="menu-item" onClick={onResetLayout}>重置布局</button>
+        </section>
+      </nav>
+      <span className="topbar-meta"><span className={`live-pill ${runtimeConnected ? 'online' : 'offline'}`} role="status" aria-live="polite"><b /> {runtimeConnected ? '在线' : '离线'}</span></span>
     </header>
     <div className={`workspace-body ${layoutMode === 'tasks' ? 'layout-tasks' : ''}`}>
       {layoutMode === 'tasks' && <TaskListHost onOpen={(id) => { useChatStore.getState().selectConversation(id); openBuffer('chat'); }} />}
-      <aside className={`quick-rail ${railOpen ? 'open' : 'closed'}`} aria-label="快捷入口" onPointerEnter={keepRailOpen} onPointerLeave={scheduleHideRail}>
-        <button type="button" className="rail-toggle" onClick={toggleRail} aria-label={railOpen ? '收起快捷栏' : '展开快捷栏'}>{railOpen ? '«' : '»'}</button>
-        {railOpen && RAIL_KINDS.map((kind) => <button key={kind} type="button" className="rail-item" onClick={() => openBuffer(kind)}><span>{kind.toUpperCase().slice(0, 3)}</span>{PANEL_TITLES[kind]}</button>)}
-      </aside>
       <div className="workspace">
         <div className="dockview-host"><DockviewReact components={panelComponents} rightHeaderActionsComponent={GroupHeaderActions} onReady={onReady} className="dockview-theme-abyss" messages={DOCKVIEW_MESSAGES} /></div>
       </div>

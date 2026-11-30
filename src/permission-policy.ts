@@ -11,6 +11,8 @@ export function parsePermissionMode(value: unknown, fallback: PermissionMode): P
 
 const READ_ONLY_COMMANDS = new Set(['ls', 'dir', 'pwd', 'cat', 'type', 'echo', 'git', 'head', 'tail', 'wc', 'where', 'which']);
 const GIT_READ_ONLY_SUBCOMMANDS = new Set(['status', 'log', 'diff', 'show', 'branch', 'rev-parse']);
+/** `git branch` only lists branches when given one of these flags or no arguments; anything else creates, deletes, or moves. */
+const GIT_BRANCH_LIST_FLAGS = new Set(['-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current', '--contains', '--no-contains', '--merged', '--no-merged', '--format', '--sort', '--column', '--no-column']);
 /** Git flags that write files or run external programs even on read-only subcommands. */
 const GIT_UNSAFE_FLAGS = /^(--output(=|$)|-o$|--ext-diff|--textconv|--exec|-c$|--upload-pack|--git-dir|--work-tree)/i;
 const PATH_COMMANDS = new Set(['ls', 'dir', 'cat', 'type', 'head', 'tail', 'wc']);
@@ -41,6 +43,20 @@ export function checkCommandPolicy(command: string, mode: PermissionMode): { all
   if (!READ_ONLY_COMMANDS.has(name)) return { allowed: false, reason: `标准模式下不允许执行命令 '${head}'。` };
   if (name === 'git') {
     if (!GIT_READ_ONLY_SUBCOMMANDS.has(sub)) return { allowed: false, reason: '标准模式下只允许只读 git 子命令。' };
+    if (sub === 'branch') {
+      // A bare name after --list / --contains / --merged / --format is a pattern or value, not a branch to create.
+      const VALUE_FLAGS = new Set(['--list', '-l', '--contains', '--no-contains', '--merged', '--no-merged', '--format', '--sort']);
+      let expectsValue = false;
+      for (const arg of rest) {
+        if (expectsValue) { expectsValue = false; continue; }
+        if (!arg.startsWith('-')) {
+          return { allowed: false, reason: `标准模式下 git branch 只允许列出分支，不允许 '${arg}'。` };
+        }
+        const flag = arg.replace(/=.*$/, '');
+        if (!GIT_BRANCH_LIST_FLAGS.has(flag)) return { allowed: false, reason: `标准模式下 git branch 只允许列出分支，不允许 '${arg}'。` };
+        if (VALUE_FLAGS.has(flag) && !arg.includes('=')) expectsValue = true;
+      }
+    }
     const flagged = [sub, ...rest].find((arg) => GIT_UNSAFE_FLAGS.test(arg));
     if (flagged) return { allowed: false, reason: `标准模式下不允许 git 参数 '${flagged}'。` };
   }

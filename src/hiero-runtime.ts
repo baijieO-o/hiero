@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { AgentExecutor } from './agent-executor.js';
 import { COMPACT_SUMMARY_PREFIX, ContextCompactor, DEFAULT_KEEP_RECENT } from './context-compactor.js';
+import { normalizeTitle, TITLE_INSTRUCTION, titleTranscript } from './conversation-title.js';
 import { breakdownContextUsage, type ContextUsageBreakdown } from './context-usage.js';
 import { AgentWorkflow, type AutomaticHandoffResult, type WorkflowOptions, type WorkflowOutcome } from './agent-workflow.js';
 import { AgentStateMachine, AgentState } from './state-machine.js';
@@ -96,6 +97,7 @@ import { listDirectory, pickFolder, readTextFile, runCommand } from './workspace
 import { runVerification, VERIFY_COMMAND_PREFIX } from './verification.js';
 import { buildTaskStatus } from './task-status.js';
 import { ensureConversationWorktree, mergeConversationWorktree, removeConversationWorktree, type NonGitPolicy } from './worktree.js';
+import { COMMIT_DIFF_LIMIT, COMMIT_MESSAGE_INSTRUCTION, commitAll, getFullDiff, getGitDiff, getGitStatus, normalizeCommitMessage, pushCurrentBranch } from './git-service.js';
 import { ProcessManager } from './process-manager.js';
 import { deleteSkill, listSkills, readSkill, saveSkill, type SkillScope } from './skill-store.js';
 import { canBranchFrom, createSerializedApprover, runBranchRetry } from './branch-retry.js';
@@ -339,6 +341,12 @@ function isChatCompactRequest(message: unknown): message is ChatCompactRequest {
   return typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'chat_compact' && typeof (message as { request_id?: unknown }).request_id === 'string';
 }
 
+interface ChatTitleRequest { type: 'chat_title'; request_id: string; user_text: string; assistant_text: string; workspace?: string }
+
+function isChatTitleRequest(message: unknown): message is ChatTitleRequest {
+  return typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'chat_title' && typeof (message as { request_id?: unknown }).request_id === 'string';
+}
+
 const MAX_CHAT_IMAGES = 4;
 const IMAGE_DATA_URL = /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
 
@@ -386,6 +394,19 @@ function parseAskUserArgs(rawArguments: string): { message: string; fields: AskU
 
 function isWriteRollbackRequest(message: unknown): boolean {
   return typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'write_rollback';
+}
+
+type GitRequest =
+  | { type: 'git_status' | 'git_push'; workspace: string }
+  | { type: 'git_diff'; workspace: string; path?: string }
+  | { type: 'git_commit'; workspace: string; message: string }
+  | { type: 'git_suggest_message'; workspace: string };
+
+function isGitRequest(message: unknown): message is GitRequest {
+  if (typeof message !== 'object' || message === null) return false;
+  const candidate = message as { type?: unknown; workspace?: unknown };
+  return (candidate.type === 'git_status' || candidate.type === 'git_push' || candidate.type === 'git_diff' || candidate.type === 'git_commit' || candidate.type === 'git_suggest_message')
+    && typeof candidate.workspace === 'string';
 }
 
 function isConversationWorktreeRequest(message: unknown): message is { type: 'worktree_merge' | 'worktree_remove'; workspace: string; conversation_id: string; force?: boolean } {
@@ -578,6 +599,7 @@ export class HieroRuntime {
       else if (isWriteRollbackRequest(message)) await this.handleWriteRollback(client);
       else if (isFileRevertRequest(message)) await this.handleFileRevert(message, client);
       else if (isConversationWorktreeRequest(message)) await this.handleConversationWorktree(message, client);
+      else if (isGitRequest(message)) await this.handleGit(message, client);
       else if (isProcessRequest(message)) this.handleProcessRequest(message, client);
       else if (isAllowlistRequest(message)) this.handleAllowlistRequest(message, client);
       else if (isChatRequest(message)) await this.handleChat(message, client);
@@ -594,6 +616,7 @@ export class HieroRuntime {
       else if (isChatUsageRequest(message)) await this.handleChatUsage(message, client);
       else if (isUsageStatsRequest(message)) this.runtime.send({ type: 'USAGE_STATS', payload: { request_id: message.request_id, ...readUsageStats(this.configWatcher.current().logging.file) } }, client);
       else if (isChatCompactRequest(message)) await this.handleChatCompact(message, client);
+      else if (isChatTitleRequest(message)) await this.handleChatTitle(message, client);
       else if (isTaskHistoryRequest(message)) this.runtime.send({ type: 'TASK_HISTORY', payload: { tasks: this.stateStore.listTasks() } }, client);
       else if (isChatTraceHistoryRequest(message)) this.runtime.send({ type: 'CHAT_TRACE_HISTORY', payload: { workspace: this.workspaceFor(message.workspace), traces: await listChatTraces(this.workspaceFor(message.workspace)) } }, client);
       else if (isSettingsRequest(message)) this.runtime.send({ type: 'SETTINGS', payload: this.readModelSettings() }, client);
@@ -629,9 +652,9 @@ export class HieroRuntime {
 
   /** Merges or removes a conversation's git worktree. Results go back as WORKTREE_RESULT. */
   private async handleConversationWorktree(request: { type: 'worktree_merge' | 'worktree_remove'; workspace: string; conversation_id: string; force?: boolean }, client: WebSocket): Promise<void> {
-    const root = this.workspaceFor(request.workspace);
     const reply = (payload: { ok: boolean; message?: string; outcome?: unknown }) => this.runtime.send({ type: 'WORKTREE_RESULT', payload: { action: request.type, conversation_id: request.conversation_id, ...payload } }, client);
     try {
+      const root = this.workspaceFor(request.workspace);
       if (request.type === 'worktree_merge') {
         reply({ ok: true, outcome: await mergeConversationWorktree(root, request.conversation_id) });
       } else {
@@ -640,6 +663,47 @@ export class HieroRuntime {
       }
     } catch (cause) {
       reply({ ok: false, message: cause instanceof Error ? cause.message : String(cause) });
+    }
+  }
+
+  /** Source-control requests for the chat's workspace. Results go back as GIT_RESULT with the request type. */
+  private async handleGit(request: GitRequest, client: WebSocket): Promise<void> {
+    const reply = (payload: { ok: boolean; message?: string | undefined; data?: unknown }) =>
+      this.runtime.send({ type: 'GIT_RESULT', payload: { action: request.type, ...payload } }, client);
+    try {
+      const root = this.workspaceFor(request.workspace);
+      if (request.type === 'git_status') reply({ ok: true, data: await getGitStatus(root) });
+      else if (request.type === 'git_diff') reply({ ok: true, data: await getGitDiff(root, request.path) });
+      else if (request.type === 'git_commit') reply({ ok: true, data: await commitAll(root, request.message) });
+      else if (request.type === 'git_suggest_message') reply({ ok: true, data: await this.suggestCommitMessage(root) });
+      else {
+        const pushed = await pushCurrentBranch(root);
+        reply({ ok: pushed.ok, message: pushed.ok ? undefined : pushed.message, data: pushed });
+      }
+    } catch (cause) {
+      reply({ ok: false, message: cause instanceof Error ? cause.message : String(cause) });
+    }
+  }
+
+  /** Drafts a one-line commit message from the working-tree diff. Returns '' on failure so the user can type one. */
+  private async suggestCommitMessage(root: string): Promise<string> {
+    const diff = await getFullDiff(root, COMMIT_DIFF_LIMIT);
+    if (!diff.trim()) return '';
+    const task: TaskContract = {
+      task_id: randomUUID(),
+      workspace_path: root,
+      model_config: { preferred_model: process.env.HIERO_COMPACT_MODEL || this.modelForKind('compaction') || 'auto', fallback_chain: [] },
+      permission_mode: 'standard',
+      context_mode: 'ephemeral',
+      acceptance_criteria: [],
+      budget_envelope: { max_tokens: 2_000, max_time_ms: 30_000 },
+    };
+    try {
+      const response = await this.gateway.complete(task, { prompt: `${COMMIT_MESSAGE_INSTRUCTION}\n\n${diff}` });
+      return normalizeCommitMessage(response.content);
+    } catch (cause) {
+      console.warn(`[hiero] Commit message generation failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      return '';
     }
   }
 
@@ -787,6 +851,28 @@ export class HieroRuntime {
    } catch (cause) {
      this.runtime.send({ type: 'CHAT_COMPACTED', payload: { request_id: request.request_id, ok: false, message: cause instanceof Error ? cause.message : String(cause) } }, client);
    }
+  }
+
+  /** Names a conversation from its first exchange with the cheap compaction model. Failures are silent: the client keeps its fallback title. */
+  private async handleChatTitle(request: ChatTitleRequest, client: WebSocket | undefined): Promise<void> {
+    const workspacePath = this.workspaceFor(request.workspace);
+    const task: TaskContract = {
+      task_id: randomUUID(),
+      workspace_path: workspacePath,
+      model_config: { preferred_model: process.env.HIERO_COMPACT_MODEL || this.modelForKind('compaction') || 'auto', fallback_chain: [] },
+      permission_mode: 'standard',
+      context_mode: 'ephemeral',
+      acceptance_criteria: [],
+      budget_envelope: { max_tokens: 2_000, max_time_ms: 30_000 },
+    };
+    try {
+      const response = await this.gateway.complete(task, { prompt: `${TITLE_INSTRUCTION}\n\n${titleTranscript(request.user_text, request.assistant_text)}` });
+      const title = normalizeTitle(response.content);
+      this.runtime.send({ type: 'CHAT_TITLED', payload: { request_id: request.request_id, title } }, client);
+    } catch (cause) {
+      console.warn(`[hiero] Title generation failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      this.runtime.send({ type: 'CHAT_TITLED', payload: { request_id: request.request_id, title: '' } }, client);
+    }
   }
 
   private requestToolApproval(toolName: string, input: unknown): Promise<ApprovalDecision> {
@@ -1311,12 +1397,18 @@ export class HieroRuntime {
       // Supplements queued during the run enter the context right before the next model call.
       // The plan of this run. Its step ids are kept across model revisions and user edits.
       let currentPlan: PlanStep[] = [];
+      let planHighWater = 0;
+      const assignPlan = (inputs: PlanStepInput[]) => {
+        const allocator = new PlanIdAllocator(currentPlan, planHighWater);
+        currentPlan = allocator.assign(inputs);
+        planHighWater = allocator.highestId;
+      };
       const applySteers = () => {
         const items = steer.drain();
         if (items.length === 0) return false;
         console.log(`[chat ${request.request_id}] applied ${items.length} steer(s) before model call`);
         for (const item of items) {
-          if (item.plan) currentPlan = new PlanIdAllocator(currentPlan).assign(item.plan);
+          if (item.plan) assignPlan(item.plan);
         }
         const planEdit = items.find((item) => item.plan);
         if (planEdit) emit({ type: 'CHAT_PLAN', payload: { request_id: request.request_id, steps: currentPlan } });
@@ -1364,7 +1456,7 @@ export class HieroRuntime {
           } else if (call.function.name === 'update_plan') {
             const inputs = parsePlanArguments(call.function.arguments);
             if (inputs) {
-              currentPlan = new PlanIdAllocator(currentPlan).assign(inputs);
+              assignPlan(inputs);
               emit({ type: 'CHAT_PLAN', payload: { request_id: request.request_id, steps: currentPlan } });
               result = JSON.stringify({ status: 'recorded', steps: currentPlan.map((step) => ({ id: step.id, title: step.title, status: step.status })) });
             } else {

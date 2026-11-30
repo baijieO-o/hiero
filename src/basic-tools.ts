@@ -82,9 +82,19 @@ export function createReadFileTool(workspacePath: string): RegisteredTool<z.infe
       const lines = text.split('\n');
       const start = (offset ?? 1) - 1;
       const count = limit ?? 500;
-      const slice = lines.slice(start, start + count).join('\n').slice(0, PAGE_CHARS);
-      const next = start + count < lines.length ? start + count + 1 : undefined;
-      const hint = next ? `\n[lines ${start + 1}-${Math.min(start + count, lines.length)} of ${lines.length}; continue with offset=${next}]` : `\n[end of file, ${lines.length} lines]`;
+      // Take whole lines only, so the continuation offset always points at the first unread line.
+      let end = start;
+      let chars = 0;
+      while (end < Math.min(start + count, lines.length)) {
+        const added = (lines[end] ?? '').length + (end > start ? 1 : 0);
+        if (end > start && chars + added > PAGE_CHARS) break;
+        chars += added;
+        end++;
+      }
+      const slice = lines.slice(start, end).join('\n');
+      const hint = end < lines.length
+        ? `\n[lines ${start + 1}-${end} of ${lines.length}; continue with offset=${end + 1}]`
+        : `\n[end of file, ${lines.length} lines]`;
       return { path: target, content: slice + hint };
     },
   };
