@@ -1,4 +1,4 @@
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewHeaderActionsProps } from 'dockview-react';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
@@ -1372,6 +1372,14 @@ function ChatPanel(): ReactElement {
     }
   };
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
+  const menuElementRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = menuElementRef.current;
+    if (!element || !menu) return;
+    const { width, height } = element.getBoundingClientRect();
+    element.style.left = `${Math.max(0, Math.min(menu.x, window.innerWidth - width - 4))}px`;
+    element.style.top = `${Math.max(0, Math.min(menu.y, window.innerHeight - height - 4))}px`;
+  }, [menu]);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('hiero-chat-sidebar-width'));
     return Number.isFinite(saved) && saved >= 120 ? saved : 200;
@@ -1663,7 +1671,7 @@ function ChatPanel(): ReactElement {
           </div>}
         </div>
         {deleteConfirm}
-        {menu && <div className="chat-context-menu" style={{ left: menu.x, top: menu.y }}>
+        {menu && <div className="chat-context-menu" ref={menuElementRef} style={{ left: menu.x, top: menu.y }}>
           <button type="button" onClick={() => { setMenu(null); togglePin(menu.id); }}>{conversations.find((conv) => conv.id === menu.id)?.pinnedAt !== undefined ? '取消置顶' : '置顶'}</button>
           <button type="button" disabled={pending} onClick={() => { setMenu(null); rename(menu.id); }}>重命名</button>
           <button type="button" disabled={pending} onClick={() => { setMenu(null); remove(menu.id); }}>删除</button>
