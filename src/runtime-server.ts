@@ -25,6 +25,7 @@ export type RuntimeEvent =
   | { type: 'FILE_DIFF_RESET'; payload: { task_id: string } }
   | { type: 'WORKTREE_STATE'; payload: { conversation_id: string; workspace: string; path: string } }
   | { type: 'WORKTREE_RESULT'; payload: { action: 'worktree_merge' | 'worktree_remove'; conversation_id: string; ok: boolean; message?: string; outcome?: unknown } }
+  | { type: 'GIT_RESULT'; payload: { action: 'git_status' | 'git_diff' | 'git_commit' | 'git_push' | 'git_suggest_message'; ok: boolean; message?: string | undefined; data?: unknown } }
   | { type: 'PROCESS_STATE'; payload: { processes: ManagedProcessInfo[] } }
   | { type: 'PROCESS_OUTPUT'; payload: { id: string; lines: ManagedProcessLine[] } }
   | { type: 'ALLOWLIST_STATE'; payload: { roots: string[] } }
@@ -54,6 +55,7 @@ export type RuntimeEvent =
   | { type: 'CHAT_USAGE'; payload: { request_id: string; usage: ContextUsageBreakdown } }
   | { type: 'USAGE_STATS'; payload: { request_id: string } & UsageStats }
   | { type: 'MODEL_LIST'; payload: { request_id: string; models: string[]; error?: string } }
+  | { type: 'CHAT_TITLED'; payload: { request_id: string; title: string } }
   | { type: 'CHAT_COMPACTED'; payload: { request_id: string; summary: string; before_tokens: number; after_tokens: number; kept_messages: number } | { request_id: string; ok: false; message: string } }
   | { type: 'SETTINGS'; payload: { endpoint: string; protocol: string; model: string; token_count: number; providers?: Array<{ name: string; endpoint: string; protocol: string; model_count: number }> } }
   | { type: 'SETTINGS_SAVE_RESULT'; payload: { ok: true; settings: { endpoint: string; model: string; token_count: number } } | { ok: false; message: string } }

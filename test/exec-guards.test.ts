@@ -49,3 +49,17 @@ test('stops with MOD-006 when the task time budget is exhausted', async () => {
   const task = { ...baseTask, budget_envelope: { max_tokens: 100_000, max_time_ms: 10 } };
   await assert.rejects(new AgentExecutor(slowGateway, echoTools(), 20).exec(task, 'slow'), /MOD-006/);
 });
+
+test('calls reusing the same id in a later turn still execute', async () => {
+  const executed: string[] = [];
+  const tools = new ToolGateway();
+  tools.register({ name: 'read_file', inputSchema: z.object({ path: z.string() }), execute: ({ path }: { path: string }) => { executed.push(path); return { path }; } });
+  const sameId = 'call_0_read_file';
+  const gateway = scriptedGateway([
+    { model: 'mock', token_id: 't', content: '', tool_calls: [{ id: sameId, type: 'function', function: { name: 'read_file', arguments: '{"path":"a"}' } }] },
+    { model: 'mock', token_id: 't', content: '', tool_calls: [{ id: sameId, type: 'function', function: { name: 'read_file', arguments: '{"path":"b"}' } }] },
+    { model: 'mock', token_id: 't', content: 'done' },
+  ]);
+  await new AgentExecutor(gateway, tools, 10).exec(baseTask, 'goal', []);
+  assert.deepEqual(executed, ['a', 'b']);
+});

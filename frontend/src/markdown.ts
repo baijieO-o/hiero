@@ -1,4 +1,4 @@
-import { marked } from 'marked';
+import { marked, type Tokens, type TokenizerAndRendererExtension } from 'marked';
 import DOMPurify from 'dompurify';
 import hljs from 'highlight.js/lib/common';
 import katex from 'katex';
@@ -47,7 +47,24 @@ const renderer = {
     return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer">${text}</a>`;
   },
 };
-marked.use({ renderer });
+/**
+ * CommonMark refuses to close **bold** when the closing ** follows CJK punctuation (。 ，) and is followed by a letter.
+ * This extension accepts that closer so such bold renders correctly.
+ */
+const cjkBold: TokenizerAndRendererExtension = {
+  name: 'strong',
+  level: 'inline',
+  start(src: string) { return src.indexOf('**'); },
+  tokenizer(src: string) {
+    const match = /^\*\*(?=[^\s*])((?:[^*]|\*(?!\*))+?[^\s*])\*\*(?![\s\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])/.exec(src);
+    if (!match) return undefined;
+    return { type: 'strong', raw: match[0], text: match[1], tokens: this.lexer.inlineTokens(match[1]) };
+  },
+  renderer(token) {
+    return `<strong>${this.parser.parseInline((token as Tokens.Generic).tokens ?? [])}</strong>`;
+  },
+};
+marked.use({ renderer, extensions: [cjkBold] });
 
 function escapeHtml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');

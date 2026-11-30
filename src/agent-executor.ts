@@ -40,6 +40,28 @@ function clipToolResult(serialized: string): string {
   return `${serialized.slice(0, head)}\n…[${serialized.length - MAX_TOOL_RESULT_CHARS} chars omitted]…\n${serialized.slice(-tail)}`;
 }
 
+/**
+ * A crash can leave an assistant turn whose tool calls were only partly answered. Those calls are not
+ * re-run (their side effects are unknown); each gets an explicit error result so the history stays valid.
+ */
+function closeInterruptedToolCalls(messages: ModelMessage[]): void {
+  let lastAssistant = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'assistant' && (messages[i]?.tool_calls?.length ?? 0) > 0) { lastAssistant = i; break; }
+  }
+  if (lastAssistant < 0) return;
+  const answered = new Set(messages.slice(lastAssistant + 1).flatMap((message) => message.role === 'tool' && message.tool_call_id ? [message.tool_call_id] : []));
+  for (const call of messages[lastAssistant]?.tool_calls ?? []) {
+    if (answered.has(call.id)) continue;
+    messages.push({
+      role: 'tool',
+      content: JSON.stringify({ error: `Tool '${call.function.name}' was interrupted before it returned and was not re-run. Check its effect before repeating it.` }),
+      tool_call_id: call.id,
+      name: call.function.name,
+    });
+  }
+}
+
 export class AgentExecutor {
   public constructor(private readonly modelGateway: CompletionGateway, private readonly toolGateway: ToolGateway, private readonly maxTurns = 8, private readonly capabilityRouter?: CapabilityRouter, private readonly contextThreshold = 0.8, private readonly compactor?: ContextCompactor) {
     if (contextThreshold <= 0 || contextThreshold > 1) throw error('CTX-003', 'blocker', 'Invalid context threshold.', 'Use a threshold in the range (0, 1].');
@@ -89,6 +111,9 @@ export class AgentExecutor {
     // Tool calls already executed before a resume; they are replayed from evidence instead of re-run.
     const completedRecords = new Map<string, EvidenceRecord>();
     for (const record of evidence) completedRecords.set(record.intent_id, record);
+    // Arguments of calls executed in this run; resumed evidence does not carry them.
+    const completedArgs = new Map<string, string>();
+    if (options.resume) closeInterruptedToolCalls(messages);
     let lastSignature = '';
     let repeatCount = 0;
     for (let turn = 0; turn < this.maxTurns; turn += 1) {
@@ -112,8 +137,11 @@ export class AgentExecutor {
         if (repeatCount >= MAX_REPEATED_CALLS) {
           throw error('MOD-005', 'blocker', `Tool '${call.function.name}' was called ${repeatCount} times in a row with identical arguments.`, 'Change the arguments or approach instead of repeating the same call.');
         }
+        // Providers may reuse an id in a later turn, so a replay must also match tool name and arguments.
         const replay = call.id ? completedRecords.get(call.id) : undefined;
-        if (replay) {
+        const knownArgs = call.id ? completedArgs.get(call.id) : undefined;
+        const sameCall = replay !== undefined && replay.tool_name === call.function.name && (knownArgs === undefined || knownArgs === JSON.stringify(args));
+        if (replay && sameCall) {
           messages.push({ role: 'tool', content: clipToolResult(JSON.stringify(replay)), tool_call_id: call.id, name: call.function.name });
           continue;
         }
@@ -125,6 +153,7 @@ export class AgentExecutor {
         evidence.push(record);
         messages.push({ role: 'tool', content: clipToolResult(JSON.stringify(record)), tool_call_id: call.id, name: call.function.name });
         completedRecords.set(record.intent_id, record);
+        completedArgs.set(record.intent_id, JSON.stringify(args));
         await options.onCheckpoint?.(messages, evidence);
       }
       const stepFeedback = await options.onStep?.(evidence);

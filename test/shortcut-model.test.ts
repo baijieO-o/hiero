@@ -10,7 +10,7 @@ test('Ctrl+Shift letter shortcuts map to their actions', () => {
   assert.equal(shortcutFromEvent(press('KeyY', { ctrlKey: true, shiftKey: true })), 'newChat');
   assert.equal(shortcutFromEvent(press('KeyL', { ctrlKey: true, shiftKey: true })), 'focusChatInput');
   assert.equal(shortcutFromEvent(press('KeyP', { ctrlKey: true, shiftKey: true })), 'focusCommand');
-  assert.equal(shortcutFromEvent(press('KeyE', { ctrlKey: true, shiftKey: true })), 'toggleRail');
+  assert.equal(shortcutFromEvent(press('KeyE', { ctrlKey: true, shiftKey: true })), 'toggleMenu');
   assert.equal(shortcutFromEvent(press('KeyU', { ctrlKey: true, shiftKey: true })), 'openDocs');
 });
 

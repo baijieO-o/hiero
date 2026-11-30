@@ -97,7 +97,7 @@ export const PREFERENCE_SCHEMA: PreferenceField[] = [
   { key: 'panelAnimation', domain: '动效', title: '面板动画', description: '面板展开、收起与切换时的过渡效果', type: 'enum', options: [{ value: 'fade', label: '淡入淡出' }, { value: 'slide', label: '滑动' }, { value: 'none', label: '无' }], default: 'fade', advanced: true },
   { key: 'animationSpeed', domain: '动效', title: '动画速率（倍率）', description: '1 为默认，大于 1 更快，小于 1 更慢；0 表示关闭动画', type: 'number', minimum: 0, maximum: 3, default: 1, advanced: true },
   { key: 'scrollbarVisibility', domain: '交互', title: '滚动条显示', description: '始终显示、鼠标悬停时显示，或隐藏（仍可滚动）', type: 'enum', options: [{ value: 'always', label: '始终显示' }, { value: 'hover', label: '悬停时显示' }, { value: 'hidden', label: '隐藏' }], default: 'hover' },
-  { key: 'hotEdgeSidebar', domain: '交互', title: '热边：鼠标靠近左边缘展开侧栏', description: '鼠标移到窗口左边缘时自动展开聊天侧栏，离开后收起', type: 'boolean', default: true, advanced: true },
+  { key: 'hotEdgeSidebar', domain: '交互', title: '热边：鼠标靠近顶边展开顶部菜单', description: '鼠标移到窗口顶边时自动下滑展开顶部菜单，离开后收起；关闭后仅可通过按钮或快捷键切换', type: 'boolean', default: true, advanced: true },
   { key: 'layoutMode', domain: '交互', title: '界面布局', description: '经典：以聊天为中心；任务列表：左侧按状态列出任务。两者使用同一份数据，可随时切换', type: 'enum', options: [{ value: 'classic', label: '经典（聊天为中心）' }, { value: 'tasks', label: '任务列表' }], default: 'classic' },
   { key: 'taskMeta', domain: '交互', title: '任务列表显示时间与消息数', description: '在任务列表每项下方显示最后更新时间和消息条数', type: 'boolean', default: false },
   { key: 'taskGroupMode', domain: '交互', title: '任务列表分组方式', description: '按状态：运行中 / 待处理 / 已完成；按时间：今天 / 近 7 天 / 更早', type: 'enum', options: [{ value: 'status', label: '按状态' }, { value: 'time', label: '按时间' }], default: 'status' },

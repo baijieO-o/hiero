@@ -40,8 +40,15 @@ export function parsePlanSteps(raw: unknown): PlanStepInput[] | undefined {
 export class PlanIdAllocator {
   private counter: number;
 
-  constructor(private readonly previous: readonly PlanStep[] = []) {
-    this.counter = previous.reduce((max, step) => Math.max(max, Number(step.id.slice(1)) || 0), 0);
+  /** `highestId` is the largest id ever issued in this run; it survives deletions from `previous`. */
+  constructor(private readonly previous: readonly PlanStep[] = [], highestId = 0) {
+    const fromPrevious = previous.reduce((max, step) => Math.max(max, Number(step.id.slice(1)) || 0), 0);
+    this.counter = Math.max(fromPrevious, highestId);
+  }
+
+  /** The largest numeric id issued so far. Callers keep it and pass it to the next allocator. */
+  get highestId(): number {
+    return this.counter;
   }
 
   assign(steps: readonly PlanStepInput[]): PlanStep[] {

@@ -25,7 +25,16 @@ export const CHAT_TOOL_DEFINITIONS: ModelToolDefinition[] = [
     function: {
       name: 'read_file',
       description: 'Read a UTF-8 text file inside the current workspace. Paths are relative to the workspace root. Fails on directories; use list_dir for those.',
-      parameters: { type: 'object', additionalProperties: false, properties: { path: { type: 'string' } }, required: ['path'] },
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string' },
+          offset: { type: 'integer', minimum: 1, description: '1-based line number to start from. Use the offset given in a truncation hint to continue.' },
+          limit: { type: 'integer', minimum: 1, description: 'Maximum number of lines to return (default 500).' },
+        },
+        required: ['path'],
+      },
     },
   },
   {
