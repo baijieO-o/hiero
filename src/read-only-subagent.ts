@@ -94,25 +94,43 @@ export interface ReadOnlySubagentOptions {
   signal?: AbortSignal;
   maxTurns?: number;
   resultLimit?: number;
+  /** Cumulative token budget (input + output). Undefined or non-positive means unlimited. */
+  tokenBudget?: number;
+  /** Wall-clock budget in milliseconds. Undefined or non-positive means unlimited. */
+  timeBudgetMs?: number;
+  /** Called after every model turn and at every exit so the caller can persist progress. */
+  onCheckpoint?: (state: SubagentCheckpoint) => void;
 }
 
-/**
- * Runs a bounded read-only ReAct loop with its own message history.
- * The parent sees only the returned summary, never the sub-agent transcript.
- */
+export type SubagentStatus = 'completed' | 'turn_limit' | 'budget_exceeded' | 'cancelled';
+
+/** Snapshot passed to `onCheckpoint`. `messages` is a copy, safe to store. */
+export interface SubagentCheckpoint {
+  status: SubagentStatus | 'running';
+  messages: ModelMessage[];
+  calls: SubagentRunReport['calls'];
+  modifiedFiles: string[];
+  tokensUsed: number;
+}
+
+/** Maximum characters of one tool result kept in the sub-agent's own history. Longer results are cut with a marker. */
+export const SUBAGENT_TOOL_RESULT_LIMIT = 8_000;
+
 export interface SubagentRunReport {
-  status: 'completed' | 'turn_limit' | 'cancelled';
+  status: SubagentStatus;
   summary: string;
   calls: Array<{ tool: string; ok: boolean; detail: string }>;
   modifiedFiles: string[];
   unfinished: string[];
+  tokensUsed: number;
 }
 
 const WRITE_TOOLS = new Set(['write_file', 'edit_file']);
 
 /**
- * Runs a bounded ReAct loop with its own message history and returns a structured report,
+ * Runs a bounded read-only ReAct loop with its own message history and returns a structured report,
  * so the parent can see what changed even when the loop ends without a final reply.
+ * The parent sees only the report, never the sub-agent transcript.
  */
 export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptions): Promise<SubagentRunReport> {
   const { modelGateway, toolGateway, allowedTools, task, goal, signal } = options;
@@ -126,12 +144,39 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
 
   const calls: SubagentRunReport['calls'] = [];
   const modifiedFiles = new Set<string>();
-  const cancelled = (): SubagentRunReport => ({ status: 'cancelled', summary: '子代理已取消。', calls, modifiedFiles: [...modifiedFiles], unfinished: ['子代理被取消，之后的调用未执行。'] });
+  let tokensUsed = 0;
+  const startedAt = Date.now();
+  const tokenBudget = positiveOrUndefined(options.tokenBudget);
+  const timeBudgetMs = positiveOrUndefined(options.timeBudgetMs);
+
+  const report = (status: SubagentStatus, summary: string, unfinished: string[]): SubagentRunReport => ({
+    status, summary, calls, modifiedFiles: [...modifiedFiles], unfinished, tokensUsed,
+  });
+  const checkpoint = (status: SubagentCheckpoint['status']): void => {
+    options.onCheckpoint?.({ status, messages: messages.map((message) => ({ ...message })), calls: [...calls], modifiedFiles: [...modifiedFiles], tokensUsed });
+  };
+  const overBudget = (): string | undefined => {
+    if (tokenBudget !== undefined && tokensUsed >= tokenBudget) return `token 预算 ${tokenBudget} 已用尽（已用 ${tokensUsed}）`;
+    if (timeBudgetMs !== undefined && Date.now() - startedAt >= timeBudgetMs) return `时间预算 ${timeBudgetMs}ms 已用尽`;
+    return undefined;
+  };
+  const cancelled = (): SubagentRunReport => {
+    checkpoint('cancelled');
+    return report('cancelled', '子代理已取消。', ['子代理被取消，之后的调用未执行。']);
+  };
+
   for (let turn = 0; turn < maxTurns; turn += 1) {
     if (signal?.aborted) return cancelled();
+    const exceeded = overBudget();
+    if (exceeded) {
+      checkpoint('budget_exceeded');
+      return report('budget_exceeded', `子代理因${exceeded}而停止，任务未完成。`, ['预算耗尽；请核对已修改的文件后决定是否继续。']);
+    }
     const response: ModelResponse = await modelGateway.complete(task, { prompt: goal, messages, tools: allowedTools, ...(signal ? { signal } : {}) });
+    tokensUsed += (response.usage?.input_tokens ?? 0) + (response.usage?.output_tokens ?? 0);
     if (!response.tool_calls || response.tool_calls.length === 0) {
-      return { status: 'completed', summary: truncate(response.content, resultLimit), calls, modifiedFiles: [...modifiedFiles], unfinished: [] };
+      checkpoint('completed');
+      return report('completed', truncate(response.content, resultLimit), []);
     }
     messages.push({ role: 'assistant', content: response.content, tool_calls: response.tool_calls });
     for (const call of response.tool_calls) {
@@ -144,10 +189,10 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
         try {
           const args = JSON.parse(call.function.arguments) as unknown;
           const record = await toolGateway.execute(call.function.name, args, call.id || call.function.name, task.permission_mode);
-          result = JSON.stringify(record.result);
-          calls.push({ tool: call.function.name, ok: true, detail: summarizeArgs(args) });
-          const path = summarizeArgs(args);
-          if (WRITE_TOOLS.has(call.function.name) && path) modifiedFiles.add(path);
+          result = capToolResult(JSON.stringify(record.result));
+          const detail = summarizeArgs(args);
+          calls.push({ tool: call.function.name, ok: true, detail });
+          if (WRITE_TOOLS.has(call.function.name) && detail) modifiedFiles.add(detail);
         } catch (cause) {
           const message = cause instanceof Error ? cause.message : String(cause);
           result = JSON.stringify({ error: message });
@@ -156,14 +201,10 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
       }
       messages.push({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: result });
     }
+    checkpoint('running');
   }
-  return {
-    status: 'turn_limit',
-    summary: `子代理在 ${maxTurns} 轮内未给出最终回复，任务未完成。请勿当作已完成。`,
-    calls,
-    modifiedFiles: [...modifiedFiles],
-    unfinished: ['子代理未给出最终回复；请核对已修改的文件后再决定下一步。'],
-  };
+  checkpoint('turn_limit');
+  return report('turn_limit', `子代理在 ${maxTurns} 轮内未给出最终回复，任务未完成。请勿当作已完成。`, ['子代理未给出最终回复；请核对已修改的文件后再决定下一步。']);
 }
 
 /** Text wrapper kept for callers that only need a readable summary. */
@@ -176,6 +217,15 @@ export async function runReadOnlySubagent(options: ReadOnlySubagentOptions): Pro
   return `${report.summary}${done}\n验证状态：未验证。`;
 }
 
+function positiveOrUndefined(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Caps one tool result so a single large file read cannot fill the sub-agent's context. */
+function capToolResult(text: string): string {
+  if (text.length <= SUBAGENT_TOOL_RESULT_LIMIT) return text;
+  return `${text.slice(0, SUBAGENT_TOOL_RESULT_LIMIT)}…[结果已截断，原长 ${text.length} 字符]`;
+}
 
 /** Path argument of a tool call, or empty string when none. Used in progress logs and modified-file tracking. */
 function summarizeArgs(args: unknown): string {
