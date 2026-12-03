@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -177,6 +177,7 @@ async function executeFileWrite(write: ReviewedFileWrite, snapshots?: WriteSnaps
       throw new Error('The file changed after review. Re-read it and propose the change again.');
     }
     const { previous } = snapshots ? await snapshots.captureBeforeWrite(write.target) : { previous: current };
+    await mkdir(dirname(write.target), { recursive: true });
     await writeFile(write.target, write.content, 'utf8');
     snapshots?.recordWrite(write.target, previous, write.content);
   });

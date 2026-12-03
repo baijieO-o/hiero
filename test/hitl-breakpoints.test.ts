@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { z } from 'zod';
 import { ToolGateway } from '../src/tool-gateway.js';
 import { hitlBreakpointsFromEnv } from '../src/hiero-runtime.js';
+import { chatBreakpointsFromEnv } from '../src/chat-tool-gateway.js';
 
 function gatewayWithReadTool(): ToolGateway {
   const gateway = new ToolGateway();
@@ -52,4 +53,9 @@ test('tools without a breakpoint run without asking', async () => {
 test('HIERO_HITL_TOOLS is parsed as a trimmed comma-separated list', () => {
   assert.deepEqual(hitlBreakpointsFromEnv({ HIERO_HITL_TOOLS: ' write_file, ,edit_file ' }), ['write_file', 'edit_file']);
   assert.deepEqual(hitlBreakpointsFromEnv({}), ['write_file']);
+});
+
+test('chat breakpoints do not pin write_file unless HIERO_HITL_TOOLS names it', () => {
+  assert.deepEqual(chatBreakpointsFromEnv({}), []);
+  assert.deepEqual(chatBreakpointsFromEnv({ HIERO_HITL_TOOLS: 'write_file' }), ['write_file']);
 });

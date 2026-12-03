@@ -156,6 +156,20 @@ test('standard mode asks before workspace writes by default', async () => {
   }
 });
 
+test('write_file creates missing parent directories inside the workspace', async () => {
+  const root = await workspace();
+  try {
+    const gateway = new ToolGateway();
+    gateway.register(createWriteFileTool(root));
+
+    await gateway.execute('write_file', { path: 'deep/nested/x.txt', content: 'ok' }, 'intent-1', 'auto');
+
+    assert.equal(await readFile(join(root, 'deep', 'nested', 'x.txt'), 'utf8'), 'ok');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('the write category rule can allow standard-mode workspace writes without approval', async () => {
   const root = await workspace();
   try {

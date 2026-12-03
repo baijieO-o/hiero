@@ -19,6 +19,14 @@ export function hitlBreakpointsFromEnv(env: NodeJS.ProcessEnv = process.env): st
   return [...new Set(['write_file', ...(env.HIERO_HITL_TOOLS ?? '').split(',').map((name) => name.trim()).filter((name) => name.length > 0)])];
 }
 
+/**
+ * Chat breakpoints come only from HIERO_HITL_TOOLS. write_file is not hard-coded here, so it follows the 写入 category rule
+ * like edit_file. Operators can still pin it with HIERO_HITL_TOOLS=write_file.
+ */
+export function chatBreakpointsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [...new Set((env.HIERO_HITL_TOOLS ?? '').split(',').map((name) => name.trim()).filter((name) => name.length > 0))];
+}
+
 /** Runtime-owned services the chat tools need. Passed in explicitly so the factory has no runtime dependency. */
 export interface ChatToolGatewayDeps {
   writeSnapshots: WriteSnapshotStore;
@@ -98,7 +106,7 @@ export function createChatToolGateway(deps: ChatToolGatewayDeps, workspacePath: 
     },
   });
   tools.setApprover((toolName, input) => deps.requestApproval(toolName, input));
-  tools.setBreakpoints(hitlBreakpointsFromEnv());
+  tools.setBreakpoints(chatBreakpointsFromEnv());
   if (applyHotPlug) for (const name of deps.hotPlug.disabledToolNames()) tools.unregister(name);
   return tools;
 }
