@@ -1605,8 +1605,10 @@ export class HieroRuntime {
         : 'You are a sub-agent. Use the tools to complete the task, then reply with a concise summary (under 300 words) of what you did. You cannot change memory or delegate further.';
       this.stateStore.createSubtask({ subtaskId, parentTaskId: task.task_id, workspacePath, mode, goal });
       subtaskCreated = true;
+      const subagentModel = this.modelForKind('subagent');
       const report = await runReadOnlySubagentDetailed({
         modelGateway: this.gateway, toolGateway, allowedTools, task, goal, signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit,
+        ...(subagentModel ? { model: subagentModel } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
         onCheckpoint: (checkpoint) => this.stateStore.saveSubtaskState(subtaskId, { status: checkpoint.status, messages: checkpoint.messages, calls: checkpoint.calls, modifiedFiles: checkpoint.modifiedFiles }),
       });

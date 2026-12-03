@@ -90,6 +90,8 @@ export interface ReadOnlySubagentOptions {
   /** Full system prompt for the sub-agent. Defaults to the read-only prompt. */
   systemPrompt?: string;
   task: TaskContract;
+  /** Model for this sub-agent's calls. Undefined keeps the task's own model configuration. */
+  model?: string;
   goal: string;
   signal?: AbortSignal;
   maxTurns?: number;
@@ -133,7 +135,10 @@ const WRITE_TOOLS = new Set(['write_file', 'edit_file']);
  * The parent sees only the report, never the sub-agent transcript.
  */
 export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptions): Promise<SubagentRunReport> {
-  const { modelGateway, toolGateway, allowedTools, task, goal, signal } = options;
+  const { modelGateway, toolGateway, allowedTools, goal, signal } = options;
+  const task: TaskContract = options.model
+    ? { ...options.task, model_config: { preferred_model: options.model, fallback_chain: [] } }
+    : options.task;
   const maxTurns = options.maxTurns ?? SUBAGENT_MAX_TURNS;
   const resultLimit = options.resultLimit ?? SUBAGENT_RESULT_LIMIT;
   const allowed = new Set(allowedTools.map((tool) => tool.function.name));

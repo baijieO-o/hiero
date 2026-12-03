@@ -39,6 +39,13 @@ test('sub-agent returns the final answer when the model needs no tools', async (
   assert.equal(summary, 'done');
 });
 
+test('sub-agent uses its configured model instead of the parent task model', async () => {
+  const seen: string[] = [];
+  const model = { complete: async (t: TaskContract) => { seen.push(t.model_config.preferred_model); return reply('ok'); } } as unknown as ModelGateway;
+  await runReadOnlySubagent({ modelGateway: model, toolGateway: new ToolGateway(), allowedTools: [readTool], task, goal: 'g', model: 'small-model' });
+  assert.deepEqual(seen, ['small-model']);
+});
+
 test('sub-agent rejects tools outside the read-only allowlist', async () => {
   const gateway = new ToolGateway();
   let called = false;
