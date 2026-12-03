@@ -1578,6 +1578,8 @@ export class HieroRuntime {
    * same workspace and policy, so write_file still goes through the approval policy. Write mode never widens the parent's permission.
    */
   private async runDelegatedTask(mode: 'read' | 'write' | 'general', rawArguments: string, workspacePath: string, task: TaskContract, signal: AbortSignal, settings: SubagentSettings, categoryRules?: unknown, conversationId?: string): Promise<string> {
+    const subtaskId = randomUUID();
+    let subtaskCreated = false;
     try {
       const args = JSON.parse(rawArguments) as { task?: unknown; tools?: unknown };
       const goal = typeof args.task === 'string' ? args.task.trim() : '';
@@ -1600,11 +1602,28 @@ export class HieroRuntime {
       const systemPrompt = mode === 'read'
         ? undefined
         : 'You are a sub-agent. Use the tools to complete the task, then reply with a concise summary (under 300 words) of what you did. You cannot change memory or delegate further.';
-      const report = await runReadOnlySubagentDetailed({ modelGateway: this.gateway, toolGateway, allowedTools, task, goal, signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit, ...(systemPrompt ? { systemPrompt } : {}) });
-      if (report.status === 'cancelled') return JSON.stringify({ error: `${toolName} was cancelled.`, ...report });
-      return JSON.stringify({ summary: report.summary, status: report.status, calls: report.calls, modified_files: report.modifiedFiles, unfinished: report.unfinished });
+      this.stateStore.createSubtask({ subtaskId, parentTaskId: task.task_id, workspacePath, mode, goal });
+      subtaskCreated = true;
+      const report = await runReadOnlySubagentDetailed({
+        modelGateway: this.gateway, toolGateway, allowedTools, task, goal, signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit,
+        ...(systemPrompt ? { systemPrompt } : {}),
+        onCheckpoint: (checkpoint) => this.stateStore.saveSubtaskState(subtaskId, { status: checkpoint.status, messages: checkpoint.messages, calls: checkpoint.calls, modifiedFiles: checkpoint.modifiedFiles }),
+      });
+      if (report.status === 'cancelled') return JSON.stringify({ error: `${toolName} was cancelled.`, subtask_id: subtaskId, ...report });
+      return JSON.stringify({ subtask_id: subtaskId, summary: report.summary, status: report.status, calls: report.calls, modified_files: report.modifiedFiles, unfinished: report.unfinished });
     } catch (cause) {
-      return JSON.stringify({ error: cause instanceof Error ? cause.message : String(cause) });
+      const message = cause instanceof Error ? cause.message : String(cause);
+      // Close the sub-task record so it is not left as running after an unexpected error.
+      if (subtaskCreated) {
+        const existing = this.stateStore.getSubtask(subtaskId);
+        this.stateStore.saveSubtaskState(subtaskId, {
+          status: 'failed',
+          messages: existing?.messages ?? [],
+          calls: existing?.calls ?? [],
+          modifiedFiles: existing?.modified_files ?? [],
+        });
+      }
+      return JSON.stringify({ error: message, subtask_id: subtaskCreated ? subtaskId : undefined });
     }
   }
 
