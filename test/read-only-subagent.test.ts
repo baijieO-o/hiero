@@ -68,7 +68,19 @@ test('sub-agent stops after its turn cap', async () => {
   const gateway = new ToolGateway();
   gateway.register({ name: 'read_file', inputSchema: z.object({}).passthrough(), effect: 'read', execute: () => ({ ok: true }) });
   const summary = await runReadOnlySubagent({ modelGateway: scriptedModel([loop]), toolGateway: gateway, allowedTools: [readTool], task, goal: 'g', maxTurns: 2 });
-  assert.match(summary, /stopped after 2 turns/);
+  assert.match(summary, /2 轮内未给出最终回复，任务未完成/);
+});
+
+test('sub-agent that runs out of turns reports which calls succeeded and that the task is unfinished', async () => {
+  const gateway = new ToolGateway();
+  gateway.register({ name: 'read_file', inputSchema: z.object({ path: z.string() }), effect: 'read', execute: () => ({ ok: true }) });
+  const first = reply('', [{ id: '1', name: 'read_file', arguments: '{"path":"a.ts"}' }]);
+  const second = reply('', [{ id: '2', name: 'read_file', arguments: '{"path":"b.ts"}' }]);
+  const summary = await runReadOnlySubagent({ modelGateway: scriptedModel([first, second]), toolGateway: gateway, allowedTools: [readTool], task, goal: 'g', maxTurns: 2 });
+  assert.match(summary, /任务未完成/);
+  assert.match(summary, /read_file: 成功 \(a\.ts\)/);
+  assert.match(summary, /read_file: 成功 \(b\.ts\)/);
+  assert.doesNotMatch(summary, /Partial progress is not available/);
 });
 
 test('sub-agent truncates its summary to the configured result limit', async () => {

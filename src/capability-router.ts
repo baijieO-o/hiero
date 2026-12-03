@@ -11,6 +11,11 @@ export interface SkillDetail extends SkillSummary { content: string; }
 
 const METADATA_DESCRIPTION_LIMIT = 120;
 
+/** MCP tools that only work on the listed platforms. Offering them elsewhere makes the agent pick them for plain command execution and fail. */
+const PLATFORM_ONLY_TOOLS: Readonly<Record<string, readonly NodeJS.Platform[]>> = {
+  capture_process_scenario: ['linux', 'darwin'],
+};
+
 function compactDescription(description: string): string {
   const oneLine = description.replace(/^["']|["']$/g, '').replace(/\s+/g, ' ').trim();
   if (oneLine.length <= METADATA_DESCRIPTION_LIMIT) return oneLine;
@@ -50,10 +55,12 @@ export class CapabilityRouter {
     return summary ? { ...summary, content: await readFile(summary.path, 'utf8') } : undefined;
   }
 
-  public async searchTools(query: string): Promise<ModelToolDefinition[]> {
+  public async searchTools(query: string, platform: NodeJS.Platform = process.platform): Promise<ModelToolDefinition[]> {
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (terms.length === 0) return [];
     const tools = (await this.mcp.listTools()).filter((tool) => {
+      const supported = PLATFORM_ONLY_TOOLS[tool.name];
+      if (supported && !supported.includes(platform)) return false;
       const haystack = `${tool.name} ${tool.description ?? ''}`.toLowerCase();
       return terms.some((term) => haystack.includes(term));
     });

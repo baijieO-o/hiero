@@ -18,6 +18,14 @@ export const EDIT_FILE_TOOL_DEFINITION: ModelToolDefinition = {
     parameters: { type: 'object', additionalProperties: false, properties: { path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } }, required: ['path', 'old_string', 'new_string'] },
   },
 };
+export const START_PROCESS_TOOL_DEFINITION: ModelToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'start_process',
+    description: 'Run a shell command in the current workspace in the background and return its process id and status. Use it to run build, test, or version commands on Windows. Requires user approval outside auto mode.',
+    parameters: { type: 'object', additionalProperties: false, properties: { command: { type: 'string' } }, required: ['command'] },
+  },
+};
 export const READ_ONLY_WORKSPACE_TOOLS: ReadonlySet<string> = new Set(['read_file', 'list_dir']);
 export const CHAT_TOOL_DEFINITIONS: ModelToolDefinition[] = [
   {
@@ -47,6 +55,7 @@ export const CHAT_TOOL_DEFINITIONS: ModelToolDefinition[] = [
   },
   WRITE_FILE_TOOL_DEFINITION,
   EDIT_FILE_TOOL_DEFINITION,
+  START_PROCESS_TOOL_DEFINITION,
   {
     type: 'function',
     function: {

@@ -110,6 +110,7 @@ export async function runReadOnlySubagent(options: ReadOnlySubagentOptions): Pro
     { role: 'user', content: goal },
   ];
 
+  const log: string[] = [];
   for (let turn = 0; turn < maxTurns; turn += 1) {
     if (signal?.aborted) throw new Error('Sub-agent was cancelled.');
     const response: ModelResponse = await modelGateway.complete(task, { prompt: goal, messages, tools: allowedTools, ...(signal ? { signal } : {}) });
@@ -121,19 +122,31 @@ export async function runReadOnlySubagent(options: ReadOnlySubagentOptions): Pro
       let result: string;
       if (!allowed.has(call.function.name)) {
         result = JSON.stringify({ error: `Tool '${call.function.name}' is not available to the read-only sub-agent.` });
+        log.push(`- ${call.function.name}: 不可用`);
       } else {
         try {
           const args = JSON.parse(call.function.arguments) as unknown;
           const record = await toolGateway.execute(call.function.name, args, call.id || call.function.name, task.permission_mode);
           result = JSON.stringify(record.result);
+          log.push(`- ${call.function.name}: 成功 ${summarizeArgs(args)}`);
         } catch (cause) {
-          result = JSON.stringify({ error: cause instanceof Error ? cause.message : String(cause) });
+          const message = cause instanceof Error ? cause.message : String(cause);
+          result = JSON.stringify({ error: message });
+          log.push(`- ${call.function.name}: 失败（${message}）`);
         }
       }
       messages.push({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: result });
     }
   }
-  return `Sub-agent stopped after ${maxTurns} turns without a final answer. Partial progress is not available; narrow the task.`;
+  const done = log.length > 0 ? `\n已执行的调用（按顺序）：\n${log.join('\n')}` : '\n尚未执行任何工具调用。';
+  return `子代理在 ${maxTurns} 轮内未给出最终回复，任务未完成。请勿当作已完成。${done}\n验证状态：未验证。请先核对上面列出的文件，再决定下一步或缩小任务范围重新委派。`;
+}
+
+/** Short, human-readable summary of tool arguments, used in progress logs. */
+function summarizeArgs(args: unknown): string {
+  if (typeof args !== 'object' || args === null) return '';
+  const path = (args as { path?: unknown }).path;
+  return typeof path === 'string' ? `(${path})` : '';
 }
 
 function truncate(text: string, limit: number): string {

@@ -24,6 +24,15 @@ test('CapabilityRouter matches any word in a multi-word tool query', async () =>
   assert.deepEqual(await router.searchTools('   '), []);
 });
 
+test('CapabilityRouter hides Linux/macOS-only MCP tools on Windows', async () => {
+  const router = new CapabilityRouter(fakeMcp([
+    { name: 'capture_process_scenario', description: 'Capture a process run in a native PTY' },
+    { name: 'compare_process_captures', description: 'Compare process captures' },
+  ]));
+  assert.deepEqual((await router.searchTools('process', 'win32')).map((tool) => tool.function.name), ['compare_process_captures']);
+  assert.deepEqual((await router.searchTools('process', 'linux')).map((tool) => tool.function.name), ['capture_process_scenario', 'compare_process_captures']);
+});
+
 test('MCP tools require approval in strict mode', async () => {
   const router = new CapabilityRouter(fakeMcp([{ name: 'send_mail', description: 'Send an email' }]));
   const gateway = new ToolGateway();

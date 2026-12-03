@@ -87,3 +87,22 @@ test('resuming replays completed tool calls from evidence instead of running the
   assert.equal(result.evidence.length, 2);
   assert.equal(result.response.content, 'done');
 });
+
+test('a resumed call that reuses a completed id with different arguments runs again', async () => {
+  const checkpoints: { messages: unknown[]; evidence: unknown[] }[] = [];
+  const first = { runs: 0 };
+  const firstGateway = scripted([callsResponse(['a']), { model: 'mock', token_id: 't', content: 'done' } as unknown as ModelResponse]);
+  await new AgentExecutor(firstGateway, countingTools(first), 5).exec(task, 'goal', [], {
+    onCheckpoint: (messages, evidence) => { checkpoints.push({ messages: [...messages], evidence: [...evidence] }); },
+  });
+  const latest = checkpoints.at(-1);
+  assert.ok(latest);
+
+  // Same id 'a' but a different argument value, as a provider may reuse ids across turns.
+  const reused: ModelResponse = { model: 'mock', token_id: 't', content: '', tool_calls: [{ id: 'a', type: 'function', function: { name: 'count', arguments: '{"value":"changed"}' } }] } as unknown as ModelResponse;
+  const second = { runs: 0 };
+  const resumedGateway = scripted([reused, { model: 'mock', token_id: 't', content: 'done' } as unknown as ModelResponse]);
+  const result = await new AgentExecutor(resumedGateway, countingTools(second), 5).exec(task, 'goal', [], { resume: latest });
+  assert.equal(second.runs, 1, 'a call with changed arguments must not be replayed from evidence');
+  assert.equal((result.evidence.at(-1) as { result?: unknown } | undefined)?.result, 'changed');
+});

@@ -31,7 +31,7 @@ test('a steer queued during a model call is sent to the model on the next call',
       // Queue the supplement while the first model call is still in flight, so it must be applied before the second call.
       if (first) steerInternal({ type: 'chat_steer', request_id: 'steer-loop', steer_id: 's1', text: steerText }, fakeClient);
       const message = first
-        ? { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'update_plan', arguments: JSON.stringify({ steps: [{ title: 'step one', status: 'in_progress' }] }) } }] }
+        ? { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'update_plan', arguments: JSON.stringify({ steps: [{ title: 'step one', status: 'done' }] }) } }] }
         : { role: 'assistant', content: 'done' };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ model: 'mock', choices: [{ message }] }));
@@ -85,7 +85,7 @@ test('a user plan edit replaces the plan, keeps step ids, and reaches the next m
       const message = callNumber === 1
         ? { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'update_plan', arguments: JSON.stringify({ steps: [{ title: 'step one', status: 'in_progress' }] }) } }] }
         : callNumber === 2
-          ? { role: 'assistant', content: '', tool_calls: [{ id: 'call-2', type: 'function', function: { name: 'update_plan', arguments: JSON.stringify({ steps: [{ title: 'step one', status: 'done' }, { title: 'user added step', status: 'in_progress' }] }) } }] }
+          ? { role: 'assistant', content: '', tool_calls: [{ id: 'call-2', type: 'function', function: { name: 'update_plan', arguments: JSON.stringify({ steps: [{ title: 'step one', status: 'done' }, { title: 'user added step', status: 'done' }] }) } }] }
           : { role: 'assistant', content: 'done' };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ model: 'mock', choices: [{ message }] }));

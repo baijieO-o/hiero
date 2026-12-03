@@ -44,6 +44,11 @@ function clipToolResult(serialized: string): string {
  * A crash can leave an assistant turn whose tool calls were only partly answered. Those calls are not
  * re-run (their side effects are unknown); each gets an explicit error result so the history stays valid.
  */
+/** Normalises tool arguments so the same call compares equal regardless of key order or whitespace. */
+function canonicalArgs(raw: string): string {
+  try { return JSON.stringify(JSON.parse(raw) as unknown); } catch { return raw; }
+}
+
 function closeInterruptedToolCalls(messages: ModelMessage[]): void {
   let lastAssistant = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -111,9 +116,17 @@ export class AgentExecutor {
     // Tool calls already executed before a resume; they are replayed from evidence instead of re-run.
     const completedRecords = new Map<string, EvidenceRecord>();
     for (const record of evidence) completedRecords.set(record.intent_id, record);
-    // Arguments of calls executed in this run; resumed evidence does not carry them.
+    // Arguments of completed calls. Resumed evidence does not carry them, so take them from the assistant tool calls in history.
     const completedArgs = new Map<string, string>();
-    if (options.resume) closeInterruptedToolCalls(messages);
+    if (options.resume) {
+      closeInterruptedToolCalls(messages);
+      for (const message of messages) {
+        if (message.role !== 'assistant' || !message.tool_calls) continue;
+        for (const call of message.tool_calls) {
+          if (call.id && completedRecords.has(call.id)) completedArgs.set(call.id, canonicalArgs(call.function.arguments));
+        }
+      }
+    }
     let lastSignature = '';
     let repeatCount = 0;
     for (let turn = 0; turn < this.maxTurns; turn += 1) {
@@ -140,7 +153,8 @@ export class AgentExecutor {
         // Providers may reuse an id in a later turn, so a replay must also match tool name and arguments.
         const replay = call.id ? completedRecords.get(call.id) : undefined;
         const knownArgs = call.id ? completedArgs.get(call.id) : undefined;
-        const sameCall = replay !== undefined && replay.tool_name === call.function.name && (knownArgs === undefined || knownArgs === JSON.stringify(args));
+        // Resumed evidence has no stored arguments, so a replay is accepted only when the call provably matches.
+        const sameCall = replay !== undefined && replay.tool_name === call.function.name && knownArgs === canonicalArgs(call.function.arguments);
         if (replay && sameCall) {
           messages.push({ role: 'tool', content: clipToolResult(JSON.stringify(replay)), tool_call_id: call.id, name: call.function.name });
           continue;
@@ -153,7 +167,7 @@ export class AgentExecutor {
         evidence.push(record);
         messages.push({ role: 'tool', content: clipToolResult(JSON.stringify(record)), tool_call_id: call.id, name: call.function.name });
         completedRecords.set(record.intent_id, record);
-        completedArgs.set(record.intent_id, JSON.stringify(args));
+        completedArgs.set(record.intent_id, canonicalArgs(call.function.arguments));
         await options.onCheckpoint?.(messages, evidence);
       }
       const stepFeedback = await options.onStep?.(evidence);

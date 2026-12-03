@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { ModelGateway, OpenAICompatibleTransport, RoutedModelGateway, parseProviderList, parseTokenList, type ModelTransport } from '../src/model-gateway.js';
 import { parseEnvText } from '../src/llm-env.js';
 import { ToolGateway } from '../src/tool-gateway.js';
-import type { TaskContract } from '../src/contracts.js';
+import { HieroError, type TaskContract } from '../src/contracts.js';
 
 const task: TaskContract = {
   task_id: 'gateway-test', workspace_path: '.',
@@ -33,6 +33,19 @@ test('ModelGateway cools 429 tokens and retires 401 tokens', async () => {
   assert.deepEqual(calls, ['primary:rate-limited', 'fallback:unauthorized', 'primary:healthy']);
   now = 61_000;
   assert.equal(gateway.tokenStatuses()[0]?.cooldownUntil, 61_000);
+});
+
+test('ModelGateway keeps the transport error message when it gives up without fallback', async () => {
+  const transport: ModelTransport = {
+    complete: async () => { throw new Error('unexpected response shape: missing choices'); },
+  };
+  const gateway = new ModelGateway(transport, ['healthy'], () => 0);
+  await assert.rejects(gateway.complete(task, { prompt: 'hello' }), (cause: unknown) => {
+    assert.ok(cause instanceof HieroError);
+    assert.equal(cause.record.code, 'MOD-002');
+    assert.match(cause.record.message, /unexpected response shape: missing choices/);
+    return true;
+  });
 });
 
 test('ModelGateway rotates past 5xx and network failures to the next token', async () => {

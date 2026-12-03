@@ -32,6 +32,7 @@ export const ERROR_DOCS: ErrorDocGroup[] = [
   { group: 'GOV · 工具治理', rows: [
     { code: 'GOV-001', level: 'blocker', message: '工具未注册、需要审批，或被操作者拒绝。', causes: '工具名拼写错误，工具未注册；不可逆操作未获批准；或审批被拒绝。', suggestion: '注册工具，获取人工审批，或换用允许的权限模式与方法。' },
     { code: 'GOV-002', level: 'blocker', message: '工具参数不符合 schema。', causes: '调用参数缺失或类型不对。', suggestion: '按工具 schema 修正参数。' },
+    { code: 'GOV-004', level: 'blocker', message: '工具没有产生变化：内容已一致，或所有修改块都未被接受。', causes: '文件内容已与请求一致；或审批时没有接受任何修改块。这不是权限拒绝。', suggestion: '重新读取文件确认当前内容；若仍需修改，基于最新内容重新提出修改。' },
     { code: 'GOV-003', level: 'degradation', message: '工具执行失败。', causes: '网络错误、接口返回错误、搜索被验证码拦截，或未配置 HIERO_BRAVE_API_KEY 导致回退到 DuckDuckGo 而被拦截。', suggestion: '查看工具证据，确认安全后重试；搜索失败可配置 HIERO_BRAVE_API_KEY。' },
   ] },
   { group: 'MCP · 外部工具服务', rows: [

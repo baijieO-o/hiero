@@ -47,6 +47,21 @@ test('ToolGateway says when an approval timed out instead of a generic denial', 
   await assert.rejects(gateway.execute('write_file', { path: 'a' }, 'intent', 'standard'), /审批已超时/);
 });
 
+test('ToolGateway reports a no-op review as no-change, not as an approval failure', async () => {
+  const gateway = new ToolGateway();
+  gateway.setApprover(async () => ({ approved: true, accepted_hunks: [] }));
+  gateway.register({
+    name: 'edit_file', irreversible: true, inputSchema: z.object({ path: z.string() }),
+    review: async () => ({ hunkIds: [0], preview: 'x', apply: () => null }),
+    execute: async () => 'edited',
+  } as never);
+  await assert.rejects(gateway.execute('edit_file', { path: 'a' }, 'intent', 'auto'), (error: unknown) => {
+    assert.match(String(error), /GOV-004/);
+    assert.doesNotMatch(String(error), /GOV-001/);
+    return true;
+  });
+});
+
 test('ToolGateway waits for approver on irreversible tools and enforces denial', async () => {
   const gateway = new ToolGateway();
   let ran = 0;

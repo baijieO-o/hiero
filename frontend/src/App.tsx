@@ -303,7 +303,7 @@ interface ChatMessage {
 
 interface ChatUsage { input_tokens: number; output_tokens: number; calls: number; duration_ms: number }
 
-const EXECUTION_LABELS: Record<string, string> = { completed: '已完成', failed: '失败', cancelled: '已取消' };
+const EXECUTION_LABELS: Record<string, string> = { completed: '已完成', incomplete: '未完成', failed: '失败', cancelled: '已取消' };
 const VERIFICATION_LABELS: Record<string, string> = { not_run: '未验证', passed: '通过', failed: '未通过' };
 
 interface ReplyStatus { execution: string; verification: string; summary: string[] }
@@ -1339,6 +1339,11 @@ function ChatPanel(): ReactElement {
   const [sharedPageUrls, setSharedPageUrls] = useState<string[]>([]);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [sessionInfoOpen, setSessionInfoOpen] = useState(false);
+  const [runBoardCollapsed, setRunBoardCollapsed] = useState<boolean>(() => localStorage.getItem('hiero-run-board-collapsed') === '1');
+  const toggleRunBoard = () => setRunBoardCollapsed((value) => {
+    localStorage.setItem('hiero-run-board-collapsed', value ? '0' : '1');
+    return !value;
+  });
   const [folderPicking, setFolderPicking] = useState(false);
   const [folderError, setFolderError] = useState<string | null>(null);
   const permissionDetailsRef = useRef<HTMLDetailsElement>(null);
@@ -1717,20 +1722,25 @@ function ChatPanel(): ReactElement {
           const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
           const runningTools = streamingSegments.filter((seg): seg is Extract<ChatSegment, { kind: 'tool' }> => seg.kind === 'tool');
           const artifacts = pending ? [] : (lastAssistant?.files ?? []);
-          return <section className="chat-run-board" aria-label="运行面板">
-            <div className="chat-run-region">
+          return <section className={`chat-run-board${runBoardCollapsed ? ' is-collapsed' : ''}`} aria-label="运行面板">
+            <header className="chat-run-board-bar">
+              <span className="chat-run-summary">{pending ? `执行中 · ${runningTools.length} 次工具` : '已结束'}</span>
+              <span className="chat-run-goal-inline">{lastUser?.content ?? '（无）'}</span>
+              <button type="button" className="chat-run-toggle" aria-expanded={!runBoardCollapsed} aria-label={runBoardCollapsed ? '展开运行面板' : '收起运行面板'} title={runBoardCollapsed ? '展开' : '收起'} onClick={toggleRunBoard}>{runBoardCollapsed ? '▴' : '▾'}</button>
+            </header>
+            {!runBoardCollapsed && <div className="chat-run-region">
               <header className="chat-run-board-head"><span>任务</span></header>
               <p className="chat-run-goal">{lastUser?.content ?? '（无）'}</p>
-            </div>
-            {plan.length > 0 && <PlanEditor plan={plan} pending={pending} onSave={steerPlan} />}
-            {pending && <div className="chat-run-region">
+            </div>}
+            {!runBoardCollapsed && plan.length > 0 && <PlanEditor plan={plan} pending={pending} onSave={steerPlan} />}
+            {!runBoardCollapsed && pending && <div className="chat-run-region">
               <header className="chat-run-board-head"><span>执行</span><span className="chat-run-board-progress">{runningTools.length} 次工具</span></header>
               <ul className="chat-run-exec">
                 {runningTools.length === 0 && <li className="chat-run-empty">等待模型响应…</li>}
                 {runningTools.map((seg, index) => <li key={`${index}-${seg.step.name}`}>{seg.step.name}</li>)}
               </ul>
             </div>}
-            {artifacts.length > 0 && <div className="chat-run-region">
+            {!runBoardCollapsed && artifacts.length > 0 && <div className="chat-run-region">
               <header className="chat-run-board-head"><span>成果</span><span className="chat-run-board-progress">{artifacts.length} 个文件</span></header>
               <ul className="chat-run-exec">
                 {artifacts.map((file) => <li key={file}>{file}</li>)}

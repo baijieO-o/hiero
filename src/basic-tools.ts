@@ -153,15 +153,33 @@ function reviewFileWrite(target: string, current: string | null, proposed: strin
   };
 }
 
-/** Writes only if the file still matches the reviewed text. Snapshots the previous content first so it can be reverted. */
+/** Last queued write per file. Writes to the same file run one at a time; different files stay independent. */
+const fileWriteQueues = new Map<string, Promise<unknown>>();
+
+function serializeFileWrite<T>(target: string, task: () => Promise<T>): Promise<T> {
+  const previous = fileWriteQueues.get(target) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(task);
+  fileWriteQueues.set(target, run);
+  void run.finally(() => {
+    if (fileWriteQueues.get(target) === run) fileWriteQueues.delete(target);
+  }).catch(() => undefined);
+  return run;
+}
+
+/**
+ * Writes only if the file still matches the reviewed text. Snapshots the previous content first so it can be reverted.
+ * The check and the write run under a per-file queue, so a second write to the same file waits for the first.
+ */
 async function executeFileWrite(write: ReviewedFileWrite, snapshots?: WriteSnapshotStore): Promise<void> {
-  const current = await readFile(write.target, 'utf8').catch(() => null);
-  if (contentHash(current ?? '') !== write.reviewedHash) {
-    throw new Error('The file changed after review. Re-read it and propose the change again.');
-  }
-  const { previous } = snapshots ? await snapshots.captureBeforeWrite(write.target) : { previous: current };
-  await writeFile(write.target, write.content, 'utf8');
-  snapshots?.recordWrite(write.target, previous, write.content);
+  return serializeFileWrite(write.target, async () => {
+    const current = await readFile(write.target, 'utf8').catch(() => null);
+    if (contentHash(current ?? '') !== write.reviewedHash) {
+      throw new Error('The file changed after review. Re-read it and propose the change again.');
+    }
+    const { previous } = snapshots ? await snapshots.captureBeforeWrite(write.target) : { previous: current };
+    await writeFile(write.target, write.content, 'utf8');
+    snapshots?.recordWrite(write.target, previous, write.content);
+  });
 }
 
 /** Applies one exact, unique string replacement. Unlike write_file, it never rewrites unrelated content. */

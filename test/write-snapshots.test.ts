@@ -33,6 +33,29 @@ test('rollback restores overwritten files and removes newly created ones', async
   }
 });
 
+test('concurrent writes to one file never interleave: the later one is refused cleanly, not half-applied', async () => {
+  const root = await workspace();
+  try {
+    const gateway = new ToolGateway();
+    gateway.register(createWriteFileTool(root, new WriteSnapshotStore()));
+    await writeFile(join(root, 'same.txt'), 'original', 'utf8');
+    const [first, second] = await Promise.allSettled([
+      gateway.execute('write_file', { path: 'same.txt', content: 'first' }, 'i-1', 'auto'),
+      gateway.execute('write_file', { path: 'same.txt', content: 'second' }, 'i-2', 'auto'),
+    ]);
+    const outcomes = [first, second];
+    const winners = outcomes.filter((outcome) => outcome.status === 'fulfilled');
+    const losers = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
+    assert.equal(winners.length, 1, 'exactly one write applies');
+    assert.equal(losers.length, 1);
+    assert.match(String(losers[0]!.reason), /changed after review/);
+    const winnerContent = first.status === 'fulfilled' ? 'first' : 'second';
+    assert.equal(await readFile(join(root, 'same.txt'), 'utf8'), winnerContent);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('revertFile restores one file and leaves the rest of the task untouched', async () => {
   const root = await workspace();
   try {

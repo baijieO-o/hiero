@@ -121,7 +121,7 @@ export class ToolGateway {
       }
       const next = plan.apply(accepted);
       if (next === null) {
-        throw error('GOV-001', 'blocker', `Tool '${toolName}' made no change: no hunks were accepted or nothing differs.`, 'Choose a different approach or ask for approval again.');
+        throw error('GOV-004', 'blocker', `Tool '${toolName}' made no change: no hunks were accepted or nothing differs. This is not an approval denial.`, 'Re-read the file to confirm its current content. If the change is still needed, propose it again with new hunks.');
       }
       executable = next;
     } else if (requiresApproval && approver) {

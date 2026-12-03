@@ -135,7 +135,9 @@ export class ModelGateway {
           continue;
         }
         if (cause instanceof HieroError) throw cause;
-        throw error('MOD-002', 'blocker', 'Model channel failed without a recoverable fallback.', 'Inspect the model transport and fallback configuration.');
+        // Keep the transport's own message so the operator can see the real cause, not only the generic code.
+        const detail = cause instanceof Error && cause.message ? `：${cause.message}` : '';
+        throw error('MOD-002', 'blocker', `Model channel failed without a recoverable fallback${detail}`, 'Inspect the model transport and fallback configuration.');
       }
     }
     if (this.tokens.every((candidate) => candidate.retired)) {
@@ -356,7 +358,8 @@ export class OpenAICompatibleTransport implements ModelTransport {
         signal: controller.signal,
       });
       if (!response.ok) {
-        const failure = new Error(`Model request failed with status ${response.status}`) as Error & { status: number };
+        const detail = (await response.text().catch(() => '')).slice(0, 300).trim();
+        const failure = new Error(`Model request failed with status ${response.status}${detail ? `: ${detail}` : ''}`) as Error & { status: number };
         failure.status = response.status;
         throw failure;
       }

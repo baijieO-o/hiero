@@ -95,7 +95,7 @@ import { LONG_REPLY_THRESHOLD, saveLongReply } from './reply-store.js';
 import { canDelegate, DELEGATE_READ_TOOL_DEFINITION, DELEGATE_TASK_TOOL_DEFINITION, DELEGATE_WRITE_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagent, type SubagentSettings } from './read-only-subagent.js';
 import { listDirectory, pickFolder, readTextFile, runCommand } from './workspace-services.js';
 import { runVerification, VERIFY_COMMAND_PREFIX } from './verification.js';
-import { buildTaskStatus } from './task-status.js';
+import { buildTaskStatus, hasUnwrittenCode } from './task-status.js';
 import { ensureConversationWorktree, mergeConversationWorktree, removeConversationWorktree, type NonGitPolicy } from './worktree.js';
 import { COMMIT_DIFF_LIMIT, COMMIT_MESSAGE_INSTRUCTION, commitAll, getFullDiff, getGitDiff, getGitStatus, normalizeCommitMessage, pushCurrentBranch } from './git-service.js';
 import { ProcessManager } from './process-manager.js';
@@ -201,8 +201,10 @@ function withSharedContext(history: RuntimeChatRequest['messages'], sharedContex
   return history.map((item, i) => i === index ? { ...item, content: `${item.content}\n\n${sharedContext}` } : item);
 }
 
-const CHAT_SYSTEM_PROMPT = 'You are Hiero, a helpful AI assistant. You can call list_dir to list the entries of a directory in the current workspace (use "." for the workspace root), and read_file to read a file in the workspace when it helps answer the user. Use write_file to create or overwrite a UTF-8 text file in the workspace when the user asks for file changes. Write the complete final content in a single write_file call: do not write placeholders or drafts first, and do not read a file back just to check what you wrote. When generating animated pages, keep the animations running by default; do not add a prefers-reduced-motion rule that disables or shortens all animations, and only add a reduced-motion variant if the user asks for one. Use memory_recall to look up long-term memory, and memory_remember to store durable facts or preferences the user states. Use memory_append (layer 0 rules) only when the user explicitly asks you to save a rule to always-injected memory; never write it on your own initiative. When the user asks you to ask them something (e.g. "问我", "询问我", "弹窗问我") or when you need the user to choose among options or supply missing details, you MUST call the ask_user tool instead of asking in plain text. Ask only questions that change the next step, and make each one self-contained: in the message, name the missing information, why it changes the result, and the options; in the field description, state the default you will use if the user does not answer. Ask only about scope, authorization, or irreversible actions. For low-risk, reversible choices, state your assumption in the reply and continue instead of asking.';
-const CHAT_TOOL_ROUNDS = 5;
+const CHAT_SYSTEM_PROMPT = 'You are Hiero, a helpful AI assistant. You can call list_dir to list the entries of a directory in the current workspace (use "." for the workspace root), and read_file to read a file in the workspace when it helps answer the user. Use write_file to create or overwrite a UTF-8 text file in the workspace when the user asks for file changes. For a multi-file task, write one file per write_file call, finish a file before starting the next, and never put file contents in the reply instead of writing them. Write the complete final content of each file in its call: do not write placeholders or drafts first. Use read_file to check a file when you need to confirm its content before the next step. When generating animated pages, keep the animations running by default; do not add a prefers-reduced-motion rule that disables or shortens all animations, and only add a reduced-motion variant if the user asks for one. Use memory_recall to look up long-term memory, and memory_remember to store durable facts or preferences the user states. Use memory_append (layer 0 rules) only when the user explicitly asks you to save a rule to always-injected memory; never write it on your own initiative. When the user asks you to ask them something (e.g. "问我", "询问我", "弹窗问我") or when you need the user to choose among options or supply missing details, you MUST call the ask_user tool instead of asking in plain text. Ask only questions that change the next step, and make each one self-contained: in the message, name the missing information, why it changes the result, and the options; in the field description, state the default you will use if the user does not answer. Ask only about scope, authorization, or irreversible actions. For low-risk, reversible choices, state your assumption in the reply and continue instead of asking.';
+const CHAT_TOOL_ROUNDS = 12;
+/** Extra model calls allowed when the reply ends with plan steps still open. */
+const CHAT_PLAN_CONTINUE_LIMIT = 3;
 /** Chat has no per-task token cap, so compaction triggers at a fixed estimated size. */
 const CHAT_COMPACT_TOKENS = 24_000;
 
@@ -213,7 +215,7 @@ function estimateTokens(messages: readonly ModelMessage[], tools: readonly Model
 }
 
 const READ_ONLY_SUBAGENT_TOOLS = new Set(['read_file', 'list_dir', 'memory_recall']);
-const WRITE_SUBAGENT_TOOLS = new Set(['read_file', 'list_dir', 'write_file', 'edit_file', 'memory_recall']);
+const WRITE_SUBAGENT_TOOLS = new Set(['read_file', 'list_dir', 'write_file', 'edit_file', 'start_process', 'memory_recall']);
 const SUBAGENT_TOOL_NAMES = new Set(['delegate_read', 'delegate_write', 'delegate_task']);
 
 /**
@@ -1391,6 +1393,8 @@ export class HieroRuntime {
       };
       let delegatedChatTotal = 0;
       let toolRuns = 0;
+      let planContinues = 0;
+      let fileWrites = 0;
       // One gateway per chat turn: its registrations and policy depend only on this request.
       const chatToolGateway = this.createChatToolGateway(workspacePath, true, request.category_rules, request.conversation_id);
       const compactor = this.createCompactor();
@@ -1427,7 +1431,17 @@ export class HieroRuntime {
         track(response);
         endModelCall({ ok: true, detail: response.usage ? `输入 ${response.usage.input_tokens} / 输出 ${response.usage.output_tokens} tokens` : undefined });
         if (!response.tool_calls || response.tool_calls.length === 0) {
-          break;
+          const openSteps = currentPlan.filter((step) => step.status !== 'done');
+          const unwritten = hasUnwrittenCode(response.content, fileWrites);
+          if ((openSteps.length === 0 && !unwritten) || planContinues >= CHAT_PLAN_CONTINUE_LIMIT) break;
+          planContinues += 1;
+          messages.push({ role: 'assistant', content: response.content });
+          const reason = unwritten
+            ? '你在回复里输出了代码，但没有调用 write_file 写入工作区，代码没有落盘。请用 write_file 逐个文件写入，然后再给出最终回复。'
+            : `计划还有未完成的步骤：${openSteps.map((step) => step.title).join('；')}。请继续调用工具完成这些步骤，全部完成后再给出最终回复，并用 update_plan 把已完成的步骤标记为 done。`;
+          messages.push({ role: 'user', content: reason });
+          response = undefined;
+          continue;
         }
         emit({ type: 'CHAT_RESET', payload: { request_id: request.request_id } });
         messages.push({ role: 'assistant', content: response.content, tool_calls: response.tool_calls });
@@ -1479,6 +1493,7 @@ export class HieroRuntime {
           if (signal.aborted) return;
           const result = isDelegate ? delegatedResults.get(call.id) ?? '' : await runCall(call, false, allowed);
           toolRuns += 1;
+          if (!isDelegate && (call.function.name === 'write_file' || call.function.name === 'edit_file') && !isToolErrorResult(result)) fileWrites += 1;
           messages.push({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: result });
           emit({ type: 'CHAT_TOOL', payload: { request_id: request.request_id, name: call.function.name, arguments: call.function.arguments, result } });
         }
@@ -1501,7 +1516,15 @@ export class HieroRuntime {
       const verification = task.acceptance_criteria.some((item) => item.startsWith(VERIFY_COMMAND_PREFIX))
         ? await runVerification({ workspacePath, acceptanceCriteria: task.acceptance_criteria, permissionMode: task.permission_mode }).catch(() => undefined)
         : undefined;
-      const status = buildTaskStatus({ execution: 'completed', verified: verification?.verified, produced: toolRuns > 0 ? `执行了 ${toolRuns} 次工具调用` : undefined });
+      const planOpen = currentPlan.some((step) => step.status !== 'done');
+      const notWritten = hasUnwrittenCode(response.content, fileWrites);
+      const incompleteReason = notWritten ? '代码未写入工作区（回复中有代码但没有 write_file 调用）' : planOpen ? '计划未全部完成' : undefined;
+      const status = buildTaskStatus({
+        execution: incompleteReason ? 'incomplete' : 'completed',
+        verified: verification?.verified,
+        produced: toolRuns > 0 ? `执行了 ${toolRuns} 次工具调用${fileWrites > 0 ? `，写入 ${fileWrites} 个文件` : ''}` : undefined,
+        unfinished: incompleteReason,
+      });
       if (longReply) {
         const note = `${longReply.summary}\n\n回复较长（${response.content.length} 字符），已保存到 \`${longReply.path}\`。`;
         emit({ type: 'CHAT_REPLY', payload: { request_id: request.request_id, content: note, model: response.model, usage, saved_path: longReply.path, status, verification } });
