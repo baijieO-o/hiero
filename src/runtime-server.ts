@@ -93,6 +93,12 @@ function isSnapshotRequestData(data: unknown): boolean {
   }
 }
 
+/** Read-only access to sub-task records for the HTTP API. */
+export interface SubtaskReader {
+  list(): unknown[];
+  get(subtaskId: string): unknown | undefined;
+}
+
 export class RuntimeWebSocketServer {
   private readonly server: WebSocketServer;
   private readonly httpServer: HttpServer;
@@ -108,9 +114,12 @@ export class RuntimeWebSocketServer {
     port = 8080,
     private readonly replayCapacity = 500,
     private readonly health: () => Record<string, unknown> = () => ({}),
+    private readonly subtasks: SubtaskReader = { list: () => [], get: () => undefined },
   ) {
     this.httpServer = createServer((req, res) => {
-      if (req.url !== '/health' || req.method !== 'GET') {
+      const url = req.url ?? '';
+      const isSubtaskRoute = req.method === 'GET' && (url === '/subtasks' || url.startsWith('/subtasks/'));
+      if ((url !== '/health' && !isSubtaskRoute) || (url === '/health' && req.method !== 'GET')) {
         res.writeHead(404).end('Not found');
         return;
       }
@@ -118,7 +127,21 @@ export class RuntimeWebSocketServer {
         res.writeHead(403).end('Forbidden');
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ status: 'ok', ...this.health() }));
+      const json = { 'Content-Type': 'application/json; charset=utf-8' };
+      if (url === '/health') {
+        res.writeHead(200, json).end(JSON.stringify({ status: 'ok', ...this.health() }));
+        return;
+      }
+      if (url === '/subtasks') {
+        res.writeHead(200, json).end(JSON.stringify({ subtasks: this.subtasks.list() }));
+        return;
+      }
+      const record = this.subtasks.get(decodeURIComponent(url.slice('/subtasks/'.length)));
+      if (!record) {
+        res.writeHead(404, json).end(JSON.stringify({ error: 'Unknown subtask' }));
+        return;
+      }
+      res.writeHead(200, json).end(JSON.stringify({ subtask: record }));
     });
     this.httpServer.listen(port, '127.0.0.1');
     this.server = new WebSocketServer({

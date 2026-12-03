@@ -8,7 +8,7 @@ import { normalizeTitle, TITLE_INSTRUCTION, titleTranscript } from './conversati
 import { breakdownContextUsage, type ContextUsageBreakdown } from './context-usage.js';
 import { AgentWorkflow, type AutomaticHandoffResult, type WorkflowOptions, type WorkflowOutcome } from './agent-workflow.js';
 import { AgentStateMachine, AgentState } from './state-machine.js';
-import { StateStore } from './state-store.js';
+import { StateStore, type SubtaskRecord } from './state-store.js';
 import { decideRecovery, hashFileContent } from './subtask-recovery.js';
 import { ModelGateway, RoutedModelGateway, parseModelProtocol, parseProviderList, parseTokenList, type CompletionGateway, type ModelProtocol } from './model-gateway.js';
 import { ToolGateway, type ApprovalHook } from './tool-gateway.js';
@@ -17,7 +17,7 @@ export { hitlBreakpointsFromEnv };
 import { CapabilityRouter } from './capability-router.js';
 import { capabilityPromptBlock, mcpSearchGuidance } from './capability-summary.js';
 import { PlanIdAllocator, parsePlanArguments, parsePlanSteps, type PlanStep, type PlanStepInput } from './chat-plan.js';
-import { ASK_USER_TOOL_DEFINITION, CHAT_TOOL_DEFINITIONS, EDIT_FILE_TOOL_DEFINITION, READ_ONLY_WORKSPACE_TOOLS, UPDATE_PLAN_TOOL_DEFINITION, WRITE_FILE_TOOL_DEFINITION } from './chat-tool-definitions.js';
+import { ASK_USER_TOOL_DEFINITION, SUBTASK_TOOL_DEFINITION, CHAT_TOOL_DEFINITIONS, EDIT_FILE_TOOL_DEFINITION, READ_ONLY_WORKSPACE_TOOLS, UPDATE_PLAN_TOOL_DEFINITION, WRITE_FILE_TOOL_DEFINITION } from './chat-tool-definitions.js';
 import { mcpConfigPath, readMcpConfig, saveMcpConfig, toClientConfig, type McpServerEntry } from './mcp-config.js';
 import { McpToolClient } from './mcp-client.js';
 import { HotPlugRegistry, type PlugStatus } from './hot-plug.js';
@@ -241,9 +241,24 @@ export function resolveChatWorkspace(workspace: string | undefined, allowedRoots
 }
 
 
+/** Strips message history, which can be large, from a sub-task record before it is shown to the model or the HTTP API. */
+function summarizeSubtask(record: SubtaskRecord) {
+  return {
+    subtask_id: record.subtask_id,
+    parent_task_id: record.parent_task_id,
+    mode: record.mode,
+    goal: record.goal,
+    status: record.status,
+    modified_files: record.modified_files,
+    call_count: record.calls.length,
+    created_at: record.created_at,
+    updated_at: record.updated_at,
+  };
+}
+
 function chatToolDefinitions(subagent: SubagentSettings): ModelToolDefinition[] {
   const base = subagent.enabled ? CHAT_TOOL_DEFINITIONS : CHAT_TOOL_DEFINITIONS.filter((tool) => !SUBAGENT_TOOL_NAMES.has(tool.function.name));
-  return [...base, ASK_USER_TOOL_DEFINITION, UPDATE_PLAN_TOOL_DEFINITION];
+  return [...base, ASK_USER_TOOL_DEFINITION, UPDATE_PLAN_TOOL_DEFINITION, SUBTASK_TOOL_DEFINITION];
 }
 
 
@@ -536,6 +551,8 @@ export class HieroRuntime {
   private readonly mcpSignatures = new Map<string, string>();
   private readonly snowdomeSignatures = new Map<string, string>();
   private readonly approvals: ApprovalBroker;
+  /** Abort controllers for sub-tasks running in this process, keyed by subtask id. */
+  private readonly liveSubtasks = new Map<string, AbortController>();
   private readonly askUsers: AskUserBroker;
   private readonly browserSessions = new BrowserSessions({
     headlessCdpUrl: process.env.HIERO_HEADLESS_CDP_URL || undefined,
@@ -590,7 +607,13 @@ export class HieroRuntime {
       uptimeSeconds: Math.round(process.uptime()),
       runningProcesses: this.processes.list().filter((info) => info.status === 'running').length,
       allowlistedWorkspaces: this.allowedWorkspaceRoots().length,
-    }));
+    }), {
+      list: () => this.stateStore.listSubtasks(undefined, 50).map(summarizeSubtask),
+      get: (subtaskId) => {
+        const record = this.stateStore.getSubtask(subtaskId);
+        return record ? summarizeSubtask(record) : undefined;
+      },
+    });
     this.processes = new ProcessManager(4000, () => this.runtime.broadcast({ type: 'PROCESS_STATE', payload: { processes: this.processes.list() } }), processesPath);
     this.runtime.onTransition = (transition) => this.currentTaskId && this.stateStore.recordTransition(this.currentTaskId, transition.from, transition.to);
     this.approvals = new ApprovalBroker((request) => this.runtime.broadcast({ type: 'APPROVAL_REQUIRED', payload: request }));
@@ -1476,6 +1499,8 @@ export class HieroRuntime {
             result = await this.runDelegatedTask(mode, call.function.arguments, workspacePath, task, signal, subagent, request.category_rules, request.conversation_id);
           } else if (call.function.name === 'ask_user') {
             result = await this.runAskUser(call.function.arguments, signal);
+          } else if (call.function.name === 'subtask') {
+            result = await this.runSubtaskTool(call.function.arguments);
           } else if (call.function.name === 'update_plan') {
             const inputs = parsePlanArguments(call.function.arguments);
             if (inputs) {
@@ -1590,9 +1615,63 @@ export class HieroRuntime {
     return { subtask_id: subtaskId, status: record.status, ...decision };
   }
 
+  /** Runs the subtask tool: list, get, recover, or cancel. Recover only checks hashes and never replays writes. */
+  public async runSubtaskTool(rawArguments: string): Promise<string> {
+    let args: { action?: unknown; subtask_id?: unknown; limit?: unknown };
+    try {
+      args = JSON.parse(rawArguments) as typeof args;
+    } catch {
+      return JSON.stringify({ error: 'subtask arguments must be valid JSON.' });
+    }
+    const subtaskId = typeof args.subtask_id === 'string' ? args.subtask_id.trim() : '';
+    switch (args.action) {
+      case 'list': {
+        const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.min(50, Math.max(1, args.limit)) : 20;
+        return JSON.stringify({ subtasks: this.stateStore.listSubtasks(undefined, limit).map(summarizeSubtask) });
+      }
+      case 'get': {
+        if (!subtaskId) return JSON.stringify({ error: 'subtask get requires subtask_id.' });
+        const record = this.stateStore.getSubtask(subtaskId);
+        return record ? JSON.stringify({ subtask: summarizeSubtask(record) }) : JSON.stringify({ error: `Unknown subtask: ${subtaskId}` });
+      }
+      case 'recover': {
+        if (!subtaskId) return JSON.stringify({ error: 'subtask recover requires subtask_id.' });
+        const result = await this.inspectSubtaskRecovery(subtaskId);
+        if (!result) return JSON.stringify({ error: `Unknown subtask: ${subtaskId}` });
+        if (result.status !== 'interrupted') {
+          return JSON.stringify({ ...result, action: 'none', note: 'Only interrupted sub-tasks need recovery.' });
+        }
+        // A mismatch means the files on disk differ from what the sub-task recorded, so the parent must regenerate the work itself.
+        const action = result.mismatched.length > 0 ? 'regenerate' : 'accept';
+        return JSON.stringify({ ...result, action });
+      }
+      case 'cancel': {
+        if (!subtaskId) return JSON.stringify({ error: 'subtask cancel requires subtask_id.' });
+        const live = this.liveSubtasks.get(subtaskId);
+        if (live) {
+          live.abort();
+          return JSON.stringify({ subtask_id: subtaskId, status: 'cancelling' });
+        }
+        const record = this.stateStore.getSubtask(subtaskId);
+        if (!record) return JSON.stringify({ error: `Unknown subtask: ${subtaskId}` });
+        if (record.status !== 'running') return JSON.stringify({ subtask_id: subtaskId, status: record.status, note: 'Sub-task is not running; nothing to cancel.' });
+        // No live controller means the owning process is gone, so the record is stale.
+        this.stateStore.saveSubtaskState(subtaskId, { status: 'cancelled', messages: record.messages, calls: record.calls, modifiedFiles: record.modified_files, fileHashes: record.file_hashes });
+        return JSON.stringify({ subtask_id: subtaskId, status: 'cancelled' });
+      }
+      default:
+        return JSON.stringify({ error: 'subtask action must be list, get, recover, or cancel.' });
+    }
+  }
+
   private async runDelegatedTask(mode: 'read' | 'write' | 'general', rawArguments: string, workspacePath: string, task: TaskContract, signal: AbortSignal, settings: SubagentSettings, categoryRules?: unknown, conversationId?: string): Promise<string> {
     const subtaskId = randomUUID();
     let subtaskCreated = false;
+    // A per-subtask controller lets the subtask tool cancel a running delegation. It is forwarded from the chat signal.
+    const subtaskAbort = new AbortController();
+    const forwardAbort = () => subtaskAbort.abort();
+    if (signal.aborted) subtaskAbort.abort();
+    else signal.addEventListener('abort', forwardAbort, { once: true });
     try {
       const args = JSON.parse(rawArguments) as { task?: unknown; tools?: unknown };
       const goal = typeof args.task === 'string' ? args.task.trim() : '';
@@ -1617,9 +1696,10 @@ export class HieroRuntime {
         : 'You are a sub-agent. Use the tools to complete the task, then reply with a concise summary (under 300 words) of what you did. You cannot change memory or delegate further.';
       this.stateStore.createSubtask({ subtaskId, parentTaskId: task.task_id, workspacePath, mode, goal });
       subtaskCreated = true;
+      this.liveSubtasks.set(subtaskId, subtaskAbort);
       const subagentModel = this.modelForKind('subagent');
       const report = await runReadOnlySubagentDetailed({
-        modelGateway: this.gateway, toolGateway, allowedTools, task, goal, signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit,
+        modelGateway: this.gateway, toolGateway, allowedTools, task, goal, signal: subtaskAbort.signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit,
         ...(subagentModel ? { model: subagentModel } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
         hashFile: (path) => hashFileContent(resolve(workspacePath, path)),
@@ -1641,6 +1721,9 @@ export class HieroRuntime {
         });
       }
       return JSON.stringify({ error: message, subtask_id: subtaskCreated ? subtaskId : undefined });
+    } finally {
+      signal.removeEventListener('abort', forwardAbort);
+      this.liveSubtasks.delete(subtaskId);
     }
   }
 

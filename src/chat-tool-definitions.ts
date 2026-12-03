@@ -167,6 +167,25 @@ export const CHAT_TOOL_DEFINITIONS: ModelToolDefinition[] = [
   DELEGATE_TASK_TOOL_DEFINITION,
 ];
 
+/** subtask is handled by the runtime. It only reads or updates the local subtask ledger and does not run a model. */
+export const SUBTASK_TOOL_DEFINITION: ModelToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'subtask',
+    description: 'Inspect or manage delegated sub-tasks. list shows recent sub-tasks; get shows one record; recover checks an interrupted sub-task (files written before the interruption must match their recorded hashes); cancel marks a running sub-task cancelled. Recover never replays writes.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'recover', 'cancel'] },
+        subtask_id: { type: 'string', description: 'Required for get, recover, and cancel.' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Used by list. Defaults to 20.' },
+      },
+      required: ['action'],
+    },
+  },
+};
+
 /** update_plan is handled by the runtime, not the tool gateway. It only records the plan for the UI and needs no approval. */
 export const UPDATE_PLAN_TOOL_DEFINITION: ModelToolDefinition = {
   type: 'function',
