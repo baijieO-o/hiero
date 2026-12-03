@@ -22,6 +22,60 @@ export interface TaskTransitionRecord {
   at: string;
 }
 
+export type SubtaskStatus = 'running' | 'completed' | 'turn_limit' | 'budget_exceeded' | 'cancelled' | 'failed' | 'interrupted';
+
+export interface SubtaskRecord {
+  subtask_id: string;
+  parent_task_id: string | null;
+  workspace_path: string;
+  mode: string;
+  goal: string;
+  status: SubtaskStatus;
+  messages: unknown[];
+  calls: unknown[];
+  modified_files: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+/** Mutable part of a sub-task. Written after every model turn so an interrupted sub-task keeps its progress. */
+export interface SubtaskState {
+  status: SubtaskStatus;
+  messages: readonly unknown[];
+  calls: readonly unknown[];
+  modifiedFiles: readonly string[];
+}
+
+interface SubtaskRow {
+  subtask_id: string;
+  parent_task_id: string | null;
+  workspace_path: string;
+  mode: string;
+  goal: string;
+  status: SubtaskStatus;
+  messages_json: string;
+  calls_json: string;
+  modified_files_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function toSubtaskRecord(row: SubtaskRow): SubtaskRecord {
+  return {
+    subtask_id: row.subtask_id,
+    parent_task_id: row.parent_task_id,
+    workspace_path: row.workspace_path,
+    mode: row.mode,
+    goal: row.goal,
+    status: row.status,
+    messages: JSON.parse(row.messages_json) as unknown[],
+    calls: JSON.parse(row.calls_json) as unknown[],
+    modified_files: JSON.parse(row.modified_files_json) as string[],
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
 export function defaultStorePath(): string {
   return join(homedir(), '.hiero', 'hiero.db');
 }
@@ -58,6 +112,19 @@ export class StateStore {
         evidence_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         PRIMARY KEY (task_id, seq)
+      );
+      CREATE TABLE IF NOT EXISTS subtasks (
+        subtask_id TEXT PRIMARY KEY,
+        parent_task_id TEXT,
+        workspace_path TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        status TEXT NOT NULL,
+        messages_json TEXT NOT NULL,
+        calls_json TEXT NOT NULL,
+        modified_files_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
   }
@@ -114,6 +181,38 @@ export class StateStore {
 
   public listTransitions(taskId: string): TaskTransitionRecord[] {
     return this.db.prepare('SELECT task_id, from_state, to_state, at FROM task_transitions WHERE task_id = ? ORDER BY id').all(taskId) as unknown as TaskTransitionRecord[];
+  }
+
+  public createSubtask(input: { subtaskId: string; parentTaskId: string | null; workspacePath: string; mode: string; goal: string }): void {
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO subtasks (subtask_id, parent_task_id, workspace_path, mode, goal, status, messages_json, calls_json, modified_files_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'running', '[]', '[]', '[]', ?, ?)`)
+      .run(input.subtaskId, input.parentTaskId, input.workspacePath, input.mode, input.goal, now, now);
+  }
+
+  /** Replaces the mutable state of a sub-task. Called after each model turn and at every exit. */
+  public saveSubtaskState(subtaskId: string, state: SubtaskState): void {
+    this.db.prepare(`UPDATE subtasks SET status = ?, messages_json = ?, calls_json = ?, modified_files_json = ?, updated_at = ? WHERE subtask_id = ?`)
+      .run(state.status, JSON.stringify(state.messages), JSON.stringify(state.calls), JSON.stringify(state.modifiedFiles), new Date().toISOString(), subtaskId);
+  }
+
+  public getSubtask(subtaskId: string): SubtaskRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM subtasks WHERE subtask_id = ?').get(subtaskId) as unknown as SubtaskRow | undefined;
+    return row ? toSubtaskRecord(row) : undefined;
+  }
+
+  public listSubtasks(parentTaskId?: string, limit = 50): SubtaskRecord[] {
+    const rows = parentTaskId === undefined
+      ? this.db.prepare('SELECT * FROM subtasks ORDER BY updated_at DESC LIMIT ?').all(limit)
+      : this.db.prepare('SELECT * FROM subtasks WHERE parent_task_id = ? ORDER BY updated_at DESC LIMIT ?').all(parentTaskId, limit);
+    return (rows as unknown as SubtaskRow[]).map(toSubtaskRecord);
+  }
+
+  /** Marks sub-tasks left `running` by a previous process as interrupted. Their progress is kept for inspection or resume. */
+  public markRunningSubtasksInterrupted(): string[] {
+    const rows = this.db.prepare(`SELECT subtask_id FROM subtasks WHERE status = 'running'`).all() as { subtask_id: string }[];
+    this.db.prepare(`UPDATE subtasks SET status = 'interrupted', updated_at = ? WHERE status = 'running'`).run(new Date().toISOString());
+    return rows.map((row) => row.subtask_id);
   }
 
   public close(): void {

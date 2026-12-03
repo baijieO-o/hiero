@@ -61,6 +61,32 @@ test('checkpoints store the latest message history per task', () => {
   });
 });
 
+test('sub-task progress survives a restart and is marked interrupted', () => {
+  withFileStore((path) => {
+    const first = new StateStore(path);
+    first.createSubtask({ subtaskId: 's-1', parentTaskId: 't-parent', workspacePath: 'D:/ws', mode: 'write', goal: 'edit a.ts' });
+    first.saveSubtaskState('s-1', {
+      status: 'running',
+      messages: [{ role: 'user', content: 'edit a.ts' }],
+      calls: [{ tool: 'write_file', ok: true, detail: 'a.ts' }],
+      modifiedFiles: ['a.ts'],
+    });
+    first.createSubtask({ subtaskId: 's-2', parentTaskId: 'other', workspacePath: 'D:/ws', mode: 'read', goal: 'look' });
+    first.close();
+
+    const restarted = new StateStore(path);
+    assert.deepEqual(restarted.markRunningSubtasksInterrupted(), ['s-1', 's-2']);
+    const record = restarted.getSubtask('s-1');
+    assert.equal(record?.status, 'interrupted');
+    assert.equal(record?.goal, 'edit a.ts');
+    assert.deepEqual(record?.modified_files, ['a.ts']);
+    assert.deepEqual(record?.calls, [{ tool: 'write_file', ok: true, detail: 'a.ts' }]);
+    assert.deepEqual(restarted.listSubtasks('t-parent').map((row) => row.subtask_id), ['s-1']);
+    assert.equal(restarted.getSubtask('missing'), undefined);
+    restarted.close();
+  });
+});
+
 test('an interrupted task can be resumed from its checkpoint without changing its goal', () => {
   withFileStore((path) => {
     const first = new StateStore(path);
