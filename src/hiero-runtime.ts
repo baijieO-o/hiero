@@ -579,6 +579,7 @@ export class HieroRuntime {
   public constructor(port = 8080, storePath?: string, schedulesPath = defaultSchedulesPath(), processesPath = join(homedir(), '.hiero', 'processes.json')) {
     this.stateStore = new StateStore(storePath);
     this.stateStore.markRunningAsInterrupted();
+    this.stateStore.markRunningSubtasksInterrupted();
     this.schedulesPath = schedulesPath;
     this.schedules = loadSchedules(schedulesPath);
     this.scheduleTimer = setInterval(() => void this.runDueSchedules(), 60_000);
