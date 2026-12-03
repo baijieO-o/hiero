@@ -34,6 +34,8 @@ export interface SubtaskRecord {
   messages: unknown[];
   calls: unknown[];
   modified_files: string[];
+  /** Content hash of each modified file when its write succeeded. Used to verify an interrupted write. */
+  file_hashes: Record<string, string>;
   created_at: string;
   updated_at: string;
 }
@@ -44,6 +46,19 @@ export interface SubtaskState {
   messages: readonly unknown[];
   calls: readonly unknown[];
   modifiedFiles: readonly string[];
+  fileHashes?: Readonly<Record<string, string>>;
+}
+
+/** Stored in `modified_files_json`. Older rows hold a bare array of paths and are still read. */
+interface StoredModifiedFiles {
+  files: string[];
+  hashes: Record<string, string>;
+}
+
+function parseModifiedFiles(json: string): StoredModifiedFiles {
+  const parsed = JSON.parse(json) as unknown;
+  if (Array.isArray(parsed)) return { files: parsed as string[], hashes: {} };
+  return parsed as StoredModifiedFiles;
 }
 
 interface SubtaskRow {
@@ -70,7 +85,7 @@ function toSubtaskRecord(row: SubtaskRow): SubtaskRecord {
     status: row.status,
     messages: JSON.parse(row.messages_json) as unknown[],
     calls: JSON.parse(row.calls_json) as unknown[],
-    modified_files: JSON.parse(row.modified_files_json) as string[],
+    ...(({ files, hashes }) => ({ modified_files: files, file_hashes: hashes }))(parseModifiedFiles(row.modified_files_json)),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -193,7 +208,7 @@ export class StateStore {
   /** Replaces the mutable state of a sub-task. Called after each model turn and at every exit. */
   public saveSubtaskState(subtaskId: string, state: SubtaskState): void {
     this.db.prepare(`UPDATE subtasks SET status = ?, messages_json = ?, calls_json = ?, modified_files_json = ?, updated_at = ? WHERE subtask_id = ?`)
-      .run(state.status, JSON.stringify(state.messages), JSON.stringify(state.calls), JSON.stringify(state.modifiedFiles), new Date().toISOString(), subtaskId);
+      .run(state.status, JSON.stringify(state.messages), JSON.stringify(state.calls), JSON.stringify({ files: [...state.modifiedFiles], hashes: state.fileHashes ?? {} } satisfies StoredModifiedFiles), new Date().toISOString(), subtaskId);
   }
 
   public getSubtask(subtaskId: string): SubtaskRecord | undefined {

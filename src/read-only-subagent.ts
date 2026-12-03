@@ -102,6 +102,8 @@ export interface ReadOnlySubagentOptions {
   timeBudgetMs?: number;
   /** Called after every model turn and at every exit so the caller can persist progress. */
   onCheckpoint?: (state: SubagentCheckpoint) => void;
+  /** Hashes a workspace file after a successful write, so an interrupted write can be verified later. */
+  hashFile?: (path: string) => Promise<string | undefined>;
 }
 
 export type SubagentStatus = 'completed' | 'turn_limit' | 'budget_exceeded' | 'cancelled';
@@ -112,6 +114,8 @@ export interface SubagentCheckpoint {
   messages: ModelMessage[];
   calls: SubagentRunReport['calls'];
   modifiedFiles: string[];
+  /** Content hash of each modified file at the moment its write succeeded, keyed by path. */
+  fileHashes: Record<string, string>;
   tokensUsed: number;
 }
 
@@ -149,6 +153,7 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
 
   const calls: SubagentRunReport['calls'] = [];
   const modifiedFiles = new Set<string>();
+  const fileHashes: Record<string, string> = {};
   let tokensUsed = 0;
   const startedAt = Date.now();
   const tokenBudget = positiveOrUndefined(options.tokenBudget);
@@ -158,7 +163,7 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
     status, summary, calls, modifiedFiles: [...modifiedFiles], unfinished, tokensUsed,
   });
   const checkpoint = (status: SubagentCheckpoint['status']): void => {
-    options.onCheckpoint?.({ status, messages: messages.map((message) => ({ ...message })), calls: [...calls], modifiedFiles: [...modifiedFiles], tokensUsed });
+    options.onCheckpoint?.({ status, messages: messages.map((message) => ({ ...message })), calls: [...calls], modifiedFiles: [...modifiedFiles], fileHashes: { ...fileHashes }, tokensUsed });
   };
   const overBudget = (): string | undefined => {
     if (tokenBudget !== undefined && tokensUsed >= tokenBudget) return `token 预算 ${tokenBudget} 已用尽（已用 ${tokensUsed}）`;
@@ -197,7 +202,11 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
           result = capToolResult(JSON.stringify(record.result));
           const detail = summarizeArgs(args);
           calls.push({ tool: call.function.name, ok: true, detail });
-          if (WRITE_TOOLS.has(call.function.name) && detail) modifiedFiles.add(detail);
+          if (WRITE_TOOLS.has(call.function.name) && detail) {
+            modifiedFiles.add(detail);
+            const hash = await options.hashFile?.(detail);
+            if (hash) fileHashes[detail] = hash;
+          }
         } catch (cause) {
           const message = cause instanceof Error ? cause.message : String(cause);
           result = JSON.stringify({ error: message });
