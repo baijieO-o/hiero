@@ -107,6 +107,21 @@ test('oversized tool results are capped in the sub-agent history', async () => {
   assert.match(toolMessage.content, /结果已截断/);
 });
 
+test('cancel during approval stops the write tool from running even after approval', async () => {
+  const controller = new AbortController();
+  let executed = 0;
+  const gateway = new ToolGateway();
+  gateway.register({ name: 'write_file', inputSchema: z.unknown(), irreversible: true, effect: 'workspace', execute: () => { executed += 1; return 'written'; } });
+  gateway.setApprover(async () => { controller.abort(); return { approved: true }; });
+  const first = reply('', undefined, [{ id: 'c1', name: 'write_file', arguments: '{"path":"a"}' }]);
+  const report = await runReadOnlySubagentDetailed({
+    modelGateway: scriptedModel([first]), toolGateway: gateway, allowedTools: [{ type: 'function', function: { name: 'write_file', parameters: {} } }],
+    task: { ...task, permission_mode: 'strict' }, goal: 'g', signal: controller.signal,
+  });
+  assert.equal(executed, 0);
+  assert.equal(report.status, 'cancelled');
+});
+
 test('cancel signal aborted before a tool runs yields cancelled and no tool execution', async () => {
   const controller = new AbortController();
   let executed = 0;

@@ -188,7 +188,7 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
         if (signal?.aborted) return cancelled();
         try {
           const args = JSON.parse(call.function.arguments) as unknown;
-          const record = await toolGateway.execute(call.function.name, args, call.id || call.function.name, task.permission_mode);
+          const record = await toolGateway.execute(call.function.name, args, call.id || call.function.name, task.permission_mode, () => signal?.aborted === true);
           result = capToolResult(JSON.stringify(record.result));
           const detail = summarizeArgs(args);
           calls.push({ tool: call.function.name, ok: true, detail });

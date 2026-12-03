@@ -89,6 +89,8 @@ export class ToolGateway {
     rawInput: unknown,
     intentId: string,
     permissionMode: PermissionMode,
+    /** Checked after any approval returns and before the tool runs, so a cancel during approval cannot start a side effect. */
+    isCancelled?: () => boolean,
   ): Promise<EvidenceRecord> {
     const tool = this.tools.get(toolName) as RegisteredTool<TInput, TResult, unknown> | undefined;
     if (!tool) throw error('GOV-001', 'blocker', `Tool '${toolName}' is not registered.`, 'Register the tool before attempting execution.');
@@ -127,6 +129,10 @@ export class ToolGateway {
     } else if (requiresApproval && approver) {
       const decision = await approver(toolName, parsed.data);
       if (!decision.approved) throw deniedError(toolName, decision.timed_out === true);
+    }
+
+    if (isCancelled?.()) {
+      throw error('GOV-005', 'blocker', `Tool '${toolName}' was cancelled before it started.`, 'The run was cancelled; no change was made.');
     }
 
     try {
