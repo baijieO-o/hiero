@@ -4,7 +4,7 @@ import type { TaskContract } from '../src/contracts.js';
 import type { ModelGateway, ModelResponse, ModelToolDefinition } from '../src/model-gateway.js';
 import { ToolGateway } from '../src/tool-gateway.js';
 import { z } from 'zod';
-import { canDelegate, DELEGATE_TASK_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagent } from '../src/read-only-subagent.js';
+import { canDelegate, DELEGATE_TASK_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagent, runReadOnlySubagentDetailed } from '../src/read-only-subagent.js';
 
 const task: TaskContract = {
   task_id: 't',
@@ -63,6 +63,18 @@ test('write sub-agent still goes through the approval hook before writing', asyn
   assert.equal(written, false);
 });
 
+test('structured report lists modified files when the sub-agent runs out of turns', async () => {
+  const gateway = new ToolGateway();
+  const writeTool: ModelToolDefinition = { type: 'function', function: { name: 'edit_file', parameters: {} } };
+  gateway.register({ name: 'edit_file', inputSchema: z.object({ path: z.string() }).passthrough(), effect: 'workspace', irreversible: true, execute: () => ({ ok: true }) });
+  const edit = reply('', [{ id: '1', name: 'edit_file', arguments: '{"path":"src/a.ts"}' }]);
+  const report = await runReadOnlySubagentDetailed({ modelGateway: scriptedModel([edit]), toolGateway: gateway, allowedTools: [writeTool], task: { ...task, permission_mode: 'auto' }, goal: 'g', maxTurns: 1 });
+  assert.equal(report.status, 'turn_limit');
+  assert.deepEqual(report.modifiedFiles, ['src/a.ts']);
+  assert.equal(report.calls[0]?.ok, true);
+  assert.ok(report.unfinished.length > 0);
+});
+
 test('sub-agent stops after its turn cap', async () => {
   const loop = reply('', [{ id: '1', name: 'read_file', arguments: '{}' }]);
   const gateway = new ToolGateway();
@@ -78,8 +90,8 @@ test('sub-agent that runs out of turns reports which calls succeeded and that th
   const second = reply('', [{ id: '2', name: 'read_file', arguments: '{"path":"b.ts"}' }]);
   const summary = await runReadOnlySubagent({ modelGateway: scriptedModel([first, second]), toolGateway: gateway, allowedTools: [readTool], task, goal: 'g', maxTurns: 2 });
   assert.match(summary, /任务未完成/);
-  assert.match(summary, /read_file: 成功 \(a\.ts\)/);
-  assert.match(summary, /read_file: 成功 \(b\.ts\)/);
+  assert.match(summary, /read_file: 成功（a\.ts）/);
+  assert.match(summary, /read_file: 成功（b\.ts）/);
   assert.doesNotMatch(summary, /Partial progress is not available/);
 });
 

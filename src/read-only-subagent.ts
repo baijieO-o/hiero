@@ -100,7 +100,21 @@ export interface ReadOnlySubagentOptions {
  * Runs a bounded read-only ReAct loop with its own message history.
  * The parent sees only the returned summary, never the sub-agent transcript.
  */
-export async function runReadOnlySubagent(options: ReadOnlySubagentOptions): Promise<string> {
+export interface SubagentRunReport {
+  status: 'completed' | 'turn_limit' | 'cancelled';
+  summary: string;
+  calls: Array<{ tool: string; ok: boolean; detail: string }>;
+  modifiedFiles: string[];
+  unfinished: string[];
+}
+
+const WRITE_TOOLS = new Set(['write_file', 'edit_file']);
+
+/**
+ * Runs a bounded ReAct loop with its own message history and returns a structured report,
+ * so the parent can see what changed even when the loop ends without a final reply.
+ */
+export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptions): Promise<SubagentRunReport> {
   const { modelGateway, toolGateway, allowedTools, task, goal, signal } = options;
   const maxTurns = options.maxTurns ?? SUBAGENT_MAX_TURNS;
   const resultLimit = options.resultLimit ?? SUBAGENT_RESULT_LIMIT;
@@ -110,43 +124,64 @@ export async function runReadOnlySubagent(options: ReadOnlySubagentOptions): Pro
     { role: 'user', content: goal },
   ];
 
-  const log: string[] = [];
+  const calls: SubagentRunReport['calls'] = [];
+  const modifiedFiles = new Set<string>();
+  const cancelled = (): SubagentRunReport => ({ status: 'cancelled', summary: '子代理已取消。', calls, modifiedFiles: [...modifiedFiles], unfinished: ['子代理被取消，之后的调用未执行。'] });
   for (let turn = 0; turn < maxTurns; turn += 1) {
-    if (signal?.aborted) throw new Error('Sub-agent was cancelled.');
+    if (signal?.aborted) return cancelled();
     const response: ModelResponse = await modelGateway.complete(task, { prompt: goal, messages, tools: allowedTools, ...(signal ? { signal } : {}) });
     if (!response.tool_calls || response.tool_calls.length === 0) {
-      return truncate(response.content, resultLimit);
+      return { status: 'completed', summary: truncate(response.content, resultLimit), calls, modifiedFiles: [...modifiedFiles], unfinished: [] };
     }
     messages.push({ role: 'assistant', content: response.content, tool_calls: response.tool_calls });
     for (const call of response.tool_calls) {
       let result: string;
       if (!allowed.has(call.function.name)) {
-        result = JSON.stringify({ error: `Tool '${call.function.name}' is not available to the read-only sub-agent.` });
-        log.push(`- ${call.function.name}: 不可用`);
+        result = JSON.stringify({ error: `Tool '${call.function.name}' is not available to this sub-agent.` });
+        calls.push({ tool: call.function.name, ok: false, detail: '工具不可用' });
       } else {
+        if (signal?.aborted) return cancelled();
         try {
           const args = JSON.parse(call.function.arguments) as unknown;
           const record = await toolGateway.execute(call.function.name, args, call.id || call.function.name, task.permission_mode);
           result = JSON.stringify(record.result);
-          log.push(`- ${call.function.name}: 成功 ${summarizeArgs(args)}`);
+          calls.push({ tool: call.function.name, ok: true, detail: summarizeArgs(args) });
+          const path = summarizeArgs(args);
+          if (WRITE_TOOLS.has(call.function.name) && path) modifiedFiles.add(path);
         } catch (cause) {
           const message = cause instanceof Error ? cause.message : String(cause);
           result = JSON.stringify({ error: message });
-          log.push(`- ${call.function.name}: 失败（${message}）`);
+          calls.push({ tool: call.function.name, ok: false, detail: message });
         }
       }
       messages.push({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: result });
     }
   }
-  const done = log.length > 0 ? `\n已执行的调用（按顺序）：\n${log.join('\n')}` : '\n尚未执行任何工具调用。';
-  return `子代理在 ${maxTurns} 轮内未给出最终回复，任务未完成。请勿当作已完成。${done}\n验证状态：未验证。请先核对上面列出的文件，再决定下一步或缩小任务范围重新委派。`;
+  return {
+    status: 'turn_limit',
+    summary: `子代理在 ${maxTurns} 轮内未给出最终回复，任务未完成。请勿当作已完成。`,
+    calls,
+    modifiedFiles: [...modifiedFiles],
+    unfinished: ['子代理未给出最终回复；请核对已修改的文件后再决定下一步。'],
+  };
 }
 
-/** Short, human-readable summary of tool arguments, used in progress logs. */
+/** Text wrapper kept for callers that only need a readable summary. */
+export async function runReadOnlySubagent(options: ReadOnlySubagentOptions): Promise<string> {
+  const report = await runReadOnlySubagentDetailed(options);
+  if (report.status === 'cancelled') throw new Error('Sub-agent was cancelled.');
+  if (report.status === 'completed') return report.summary;
+  const log = report.calls.map((call) => `- ${call.tool}: ${call.ok ? '成功' : '失败'}${call.detail ? `（${call.detail}）` : ''}`);
+  const done = log.length > 0 ? `\n已执行的调用（按顺序）：\n${log.join('\n')}` : '\n尚未执行任何工具调用。';
+  return `${report.summary}${done}\n验证状态：未验证。`;
+}
+
+
+/** Path argument of a tool call, or empty string when none. Used in progress logs and modified-file tracking. */
 function summarizeArgs(args: unknown): string {
   if (typeof args !== 'object' || args === null) return '';
   const path = (args as { path?: unknown }).path;
-  return typeof path === 'string' ? `(${path})` : '';
+  return typeof path === 'string' ? path : '';
 }
 
 function truncate(text: string, limit: number): string {

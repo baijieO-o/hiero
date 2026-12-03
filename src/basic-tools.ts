@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { applyHunks, computeHunks, type Hunk } from './hunk-diff.js';
 import type { RegisteredTool, ReviewPlan } from './tool-gateway.js';
@@ -24,7 +24,7 @@ export const listDirInput = z.object({ path: z.string().default('.') });
 export function resolveWorkspacePath(workspacePath: string, path: string): string {
   const target = resolve(workspacePath, path);
   const workspace = resolve(workspacePath);
-  if (isAbsolute(path) || !isInside(workspace, target)) {
+  if (!isInside(workspace, target)) {
     throw new Error('Path must stay inside the configured workspace.');
   }
   const realWorkspace = realpathSync(workspace);

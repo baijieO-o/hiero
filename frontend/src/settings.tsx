@@ -133,9 +133,11 @@ export interface SubagentPreferences {
   resultLimit: number;
   maxConcurrent: number;
   maxPerChat: number;
+  /** Main-chat tool rounds; -1 means unlimited. Reaching a finite limit returns an incomplete checkpoint. */
+  chatToolRounds: number;
 }
 
-export const SUBAGENT_DEFAULTS: SubagentPreferences = { enabled: true, maxTurns: 4, resultLimit: 4000, maxConcurrent: 2, maxPerChat: 6 };
+export const SUBAGENT_DEFAULTS: SubagentPreferences = { enabled: true, maxTurns: 4, resultLimit: 4000, maxConcurrent: 2, maxPerChat: 6, chatToolRounds: -1 };
 
 interface SubagentState {
   values: SubagentPreferences;
@@ -896,9 +898,9 @@ export function SettingsPanel({ modelSettings, saveState, onSaveModel, modelList
         {showCategory('subagent') && <div className="settings-domain">
           <h3>子代理</h3>
           <label className="settings-row">
-            <span><strong>启用只读子代理</strong><small>允许模型把调研任务交给只读子代理（只能读文件、列目录、查记忆）。关闭后模型不再看到 delegate_read 工具。</small></span>
+            <span><strong>启用子代理</strong><small>允许模型把任务交给子代理：delegate_read（只读调研）、delegate_write（可写文件，需审批）、delegate_task（可接入外部工具，需审批）。关闭后模型不再看到这三个工具。</small></span>
             <label className="settings-switch">
-              <input type="checkbox" checked={subagent.enabled} onChange={(event) => updateSubagent('enabled', event.target.checked)} aria-label="启用只读子代理" />
+              <input type="checkbox" checked={subagent.enabled} onChange={(event) => updateSubagent('enabled', event.target.checked)} aria-label="启用子代理" />
               <span className="settings-switch-track" aria-hidden="true" />
             </label>
           </label>
@@ -917,6 +919,10 @@ export function SettingsPanel({ modelSettings, saveState, onSaveModel, modelList
           <label className="settings-row">
             <span><strong>每次聊天最多子代理调用数</strong><small>一次对话请求中子代理总调用次数上限（1–20），防止失控委派。</small></span>
             <input type="number" value={subagent.maxPerChat} min={1} max={20} onChange={(event) => updateSubagent('maxPerChat', Number(event.target.value))} aria-label="每次聊天最多子代理调用数" />
+          </label>
+          <label className="settings-row">
+            <span><strong>主聊天工具轮数上限</strong><small>主聊天单次回复最多连续调用工具的轮数。填 -1 表示不限（默认）；达到有限上限时返回未完成检查点，可以继续。</small></span>
+            <input type="number" value={subagent.chatToolRounds} min={-1} onChange={(event) => updateSubagent('chatToolRounds', Math.trunc(Number(event.target.value)))} aria-label="主聊天工具轮数上限" />
           </label>
           <div className="settings-form-actions">
             <button type="button" className="ghost-button" onClick={resetSubagent}>恢复子代理默认值</button>

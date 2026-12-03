@@ -92,10 +92,11 @@ import { ChatTrace, isToolErrorResult, summarizeForTrace } from './chat-trace.js
 import { ChatSteerQueue, steerMessage } from './chat-steer.js';
 import { appendChatTrace, listChatTraces } from './trace-store.js';
 import { LONG_REPLY_THRESHOLD, saveLongReply } from './reply-store.js';
-import { canDelegate, DELEGATE_READ_TOOL_DEFINITION, DELEGATE_TASK_TOOL_DEFINITION, DELEGATE_WRITE_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagent, type SubagentSettings } from './read-only-subagent.js';
+import { canDelegate, DELEGATE_READ_TOOL_DEFINITION, DELEGATE_TASK_TOOL_DEFINITION, DELEGATE_WRITE_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagentDetailed, type SubagentSettings } from './read-only-subagent.js';
 import { listDirectory, pickFolder, readTextFile, runCommand } from './workspace-services.js';
 import { runVerification, VERIFY_COMMAND_PREFIX } from './verification.js';
 import { buildTaskStatus, hasUnwrittenCode } from './task-status.js';
+import { normalizeChatToolRounds } from './chat-tool-rounds.js';
 import { ensureConversationWorktree, mergeConversationWorktree, removeConversationWorktree, type NonGitPolicy } from './worktree.js';
 import { COMMIT_DIFF_LIMIT, COMMIT_MESSAGE_INSTRUCTION, commitAll, getFullDiff, getGitDiff, getGitStatus, normalizeCommitMessage, pushCurrentBranch } from './git-service.js';
 import { ProcessManager } from './process-manager.js';
@@ -168,7 +169,7 @@ export interface RuntimeChatRequest {
   category_rules?: Partial<Record<'read' | 'write' | 'execute' | 'network', 'auto' | 'ask'>>;
   context_mode?: string;
   /** Sub-agent preferences chosen in the settings page; normalised by the backend before use. */
-  subagent?: Partial<SubagentSettings>;
+  subagent?: Partial<SubagentSettings> & { chatToolRounds?: number };
   /** Web pages shared from the built-in browser; fetched server-side and attached to the latest user message. */
   shared_urls?: string[];
   acceptance_criteria?: string[];
@@ -202,7 +203,6 @@ function withSharedContext(history: RuntimeChatRequest['messages'], sharedContex
 }
 
 const CHAT_SYSTEM_PROMPT = 'You are Hiero, a helpful AI assistant. You can call list_dir to list the entries of a directory in the current workspace (use "." for the workspace root), and read_file to read a file in the workspace when it helps answer the user. Use write_file to create or overwrite a UTF-8 text file in the workspace when the user asks for file changes. For a multi-file task, write one file per write_file call, finish a file before starting the next, and never put file contents in the reply instead of writing them. Write the complete final content of each file in its call: do not write placeholders or drafts first. Use read_file to check a file when you need to confirm its content before the next step. When generating animated pages, keep the animations running by default; do not add a prefers-reduced-motion rule that disables or shortens all animations, and only add a reduced-motion variant if the user asks for one. Use memory_recall to look up long-term memory, and memory_remember to store durable facts or preferences the user states. Use memory_append (layer 0 rules) only when the user explicitly asks you to save a rule to always-injected memory; never write it on your own initiative. When the user asks you to ask them something (e.g. "问我", "询问我", "弹窗问我") or when you need the user to choose among options or supply missing details, you MUST call the ask_user tool instead of asking in plain text. Ask only questions that change the next step, and make each one self-contained: in the message, name the missing information, why it changes the result, and the options; in the field description, state the default you will use if the user does not answer. Ask only about scope, authorization, or irreversible actions. For low-risk, reversible choices, state your assumption in the reply and continue instead of asking.';
-const CHAT_TOOL_ROUNDS = 12;
 /** Extra model calls allowed when the reply ends with plan steps still open. */
 const CHAT_PLAN_CONTINUE_LIMIT = 3;
 /** Chat has no per-task token cap, so compaction triggers at a fixed estimated size. */
@@ -1420,7 +1420,11 @@ export class HieroRuntime {
         for (const item of items) emit({ type: 'CHAT_STEER_APPLIED', payload: { request_id: request.request_id, steer_id: item.steer_id } });
         return true;
       };
-      for (let step = 0; step < CHAT_TOOL_ROUNDS; step += 1) {
+      const chatToolRounds = normalizeChatToolRounds(request.subagent?.chatToolRounds);
+      let finishedNaturally = false;
+      let roundsUsed = 0;
+      for (let step = 0; step < chatToolRounds; step += 1) {
+        roundsUsed = step + 1;
         if (estimateTokens(messages, toolDefinitions) > CHAT_COMPACT_TOKENS) {
           const compacted = await compactor.compact(task, messages);
           messages.splice(0, messages.length, ...compacted);
@@ -1431,9 +1435,12 @@ export class HieroRuntime {
         track(response);
         endModelCall({ ok: true, detail: response.usage ? `输入 ${response.usage.input_tokens} / 输出 ${response.usage.output_tokens} tokens` : undefined });
         if (!response.tool_calls || response.tool_calls.length === 0) {
-          const openSteps = currentPlan.filter((step) => step.status !== 'done');
+          const openSteps = currentPlan.filter((planStep) => planStep.status !== 'done');
           const unwritten = hasUnwrittenCode(response.content, fileWrites);
-          if ((openSteps.length === 0 && !unwritten) || planContinues >= CHAT_PLAN_CONTINUE_LIMIT) break;
+          if ((openSteps.length === 0 && !unwritten) || planContinues >= CHAT_PLAN_CONTINUE_LIMIT) {
+            finishedNaturally = true;
+            break;
+          }
           planContinues += 1;
           messages.push({ role: 'assistant', content: response.content });
           const reason = unwritten
@@ -1506,6 +1513,7 @@ export class HieroRuntime {
         track(response);
         endFinalCall({ ok: true, detail: response.usage ? `输入 ${response.usage.input_tokens} / 输出 ${response.usage.output_tokens} tokens` : undefined });
       }
+      const hitRoundLimit = !finishedNaturally && Number.isFinite(chatToolRounds) && roundsUsed >= chatToolRounds;
       usage.duration_ms = Date.now() - startedAt;
       trace.mark('reply', '完成回复', true, `共 ${usage.calls} 次模型调用，耗时 ${usage.duration_ms}ms`);
       sendTrace();
@@ -1518,7 +1526,7 @@ export class HieroRuntime {
         : undefined;
       const planOpen = currentPlan.some((step) => step.status !== 'done');
       const notWritten = hasUnwrittenCode(response.content, fileWrites);
-      const incompleteReason = notWritten ? '代码未写入工作区（回复中有代码但没有 write_file 调用）' : planOpen ? '计划未全部完成' : undefined;
+      const incompleteReason = notWritten ? '代码未写入工作区（回复中有代码但没有 write_file 调用）' : hitRoundLimit ? `工具调用轮数已达上限（${chatToolRounds} 轮），任务可能未完成；请在设置中调高上限或让我从检查点继续` : planOpen ? '计划未全部完成' : undefined;
       const status = buildTaskStatus({
         execution: incompleteReason ? 'incomplete' : 'completed',
         verified: verification?.verified,
@@ -1566,8 +1574,8 @@ export class HieroRuntime {
   }
 
   /**
-   * Runs a sub-agent with a fixed tool allowlist. It cannot delegate further, and it shares the parent's
-   * ToolGateway so write_file still goes through the approval policy. Write mode never widens the parent's permission.
+   * Runs a sub-agent with a fixed tool allowlist. It cannot delegate further. It gets its own ToolGateway over the
+   * same workspace and policy, so write_file still goes through the approval policy. Write mode never widens the parent's permission.
    */
   private async runDelegatedTask(mode: 'read' | 'write' | 'general', rawArguments: string, workspacePath: string, task: TaskContract, signal: AbortSignal, settings: SubagentSettings, categoryRules?: unknown, conversationId?: string): Promise<string> {
     try {
@@ -1578,7 +1586,10 @@ export class HieroRuntime {
       // General and write sub-agents can change files or reach external tools, so the operator approves the whole delegation outside auto mode.
       if ((mode === 'general' || mode === 'write') && task.permission_mode !== 'auto') {
         const decision = await this.requestToolApproval(toolName, { task: goal, tools: args.tools });
-        if (!decision.approved) return JSON.stringify({ error: `${toolName} was denied by the operator.` });
+        if (signal.aborted) return JSON.stringify({ error: `${toolName} was cancelled before it started.` });
+        if (!decision.approved) {
+          return JSON.stringify({ error: decision.timed_out ? `${toolName} approval timed out; nothing was run.` : `${toolName} was denied by the operator.` });
+        }
       }
       const toolGateway = this.createChatToolGateway(workspacePath, true, categoryRules, conversationId);
       const allowlist = mode === 'write' || mode === 'general' ? WRITE_SUBAGENT_TOOLS : READ_ONLY_SUBAGENT_TOOLS;
@@ -1589,8 +1600,9 @@ export class HieroRuntime {
       const systemPrompt = mode === 'read'
         ? undefined
         : 'You are a sub-agent. Use the tools to complete the task, then reply with a concise summary (under 300 words) of what you did. You cannot change memory or delegate further.';
-      const summary = await runReadOnlySubagent({ modelGateway: this.gateway, toolGateway, allowedTools, task, goal, signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit, ...(systemPrompt ? { systemPrompt } : {}) });
-      return JSON.stringify({ summary });
+      const report = await runReadOnlySubagentDetailed({ modelGateway: this.gateway, toolGateway, allowedTools, task, goal, signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit, ...(systemPrompt ? { systemPrompt } : {}) });
+      if (report.status === 'cancelled') return JSON.stringify({ error: `${toolName} was cancelled.`, ...report });
+      return JSON.stringify({ summary: report.summary, status: report.status, calls: report.calls, modified_files: report.modifiedFiles, unfinished: report.unfinished });
     } catch (cause) {
       return JSON.stringify({ error: cause instanceof Error ? cause.message : String(cause) });
     }
