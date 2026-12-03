@@ -214,8 +214,8 @@ function estimateTokens(messages: readonly ModelMessage[], tools: readonly Model
   return Math.ceil(text.length / 4);
 }
 
-const READ_ONLY_SUBAGENT_TOOLS = new Set(['read_file', 'list_dir', 'memory_recall']);
-const WRITE_SUBAGENT_TOOLS = new Set(['read_file', 'list_dir', 'write_file', 'edit_file', 'start_process', 'memory_recall']);
+const READ_ONLY_SUBAGENT_TOOLS = new Set(['read_file', 'list_dir', 'search_files', 'memory_recall']);
+const WRITE_SUBAGENT_TOOLS = new Set(['read_file', 'list_dir', 'search_files', 'write_file', 'edit_file', 'start_process', 'memory_recall']);
 const SUBAGENT_TOOL_NAMES = new Set(['delegate_read', 'delegate_write', 'delegate_task']);
 
 /**

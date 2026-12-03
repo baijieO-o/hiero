@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { applyHunks, computeHunks, type Hunk } from './hunk-diff.js';
 import type { RegisteredTool, ReviewPlan } from './tool-gateway.js';
@@ -113,6 +113,66 @@ export function createListDirTool(workspacePath: string): RegisteredTool<z.infer
         .map((entry) => ({ name: entry.name, type: entry.isDirectory() ? 'directory' as const : 'file' as const }))
         .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'directory' ? -1 : 1));
       return { path: target, entries };
+    },
+  };
+}
+
+export const searchFilesInput = z.object({
+  /** Literal text to find (case-insensitive). */
+  query: z.string().min(1).max(200),
+  /** Directory, relative to the workspace, to search under. */
+  path: z.string().default('.'),
+  /** Maximum matches returned. */
+  limit: z.number().int().min(1).max(200).default(50),
+});
+
+const SEARCH_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage']);
+const SEARCH_MAX_FILE_BYTES = 1_000_000;
+
+/**
+ * Finds literal text across workspace files. Returns file, line number, and the matching line, capped by `limit`.
+ * Read-only; skips dependency and build folders and very large files.
+ */
+export function createSearchFilesTool(workspacePath: string): RegisteredTool<z.infer<typeof searchFilesInput>, { query: string; matches: { file: string; line: number; text: string }[]; truncated: boolean }> {
+  return {
+    name: 'search_files',
+    inputSchema: searchFilesInput,
+    effect: 'read',
+    execute: async ({ query, path, limit }) => {
+      const root = resolveWorkspacePath(workspacePath, path);
+      const needle = query.toLowerCase();
+      const matches: { file: string; line: number; text: string }[] = [];
+      let truncated = false;
+      const walk = async (dir: string): Promise<void> => {
+        if (truncated) return;
+        const dirents = await readdir(dir, { withFileTypes: true });
+        dirents.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of dirents) {
+          if (truncated) return;
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            if (!SEARCH_SKIP_DIRS.has(entry.name)) await walk(full);
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          const info = await stat(full);
+          if (info.size > SEARCH_MAX_FILE_BYTES) continue;
+          const text = await readFile(full, 'utf8').catch(() => undefined);
+          if (text === undefined || text.includes('\u0000')) continue;
+          const lines = text.split('\n');
+          for (let index = 0; index < lines.length; index++) {
+            const line = lines[index] ?? '';
+            if (!line.toLowerCase().includes(needle)) continue;
+            if (matches.length >= limit) {
+              truncated = true;
+              return;
+            }
+            matches.push({ file: relative(workspacePath, full).split('\\').join('/'), line: index + 1, text: line.trim().slice(0, 300) });
+          }
+        }
+      };
+      await walk(root);
+      return { query, matches, truncated };
     },
   };
 }

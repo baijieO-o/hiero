@@ -26,7 +26,7 @@ export const START_PROCESS_TOOL_DEFINITION: ModelToolDefinition = {
     parameters: { type: 'object', additionalProperties: false, properties: { command: { type: 'string' } }, required: ['command'] },
   },
 };
-export const READ_ONLY_WORKSPACE_TOOLS: ReadonlySet<string> = new Set(['read_file', 'list_dir']);
+export const READ_ONLY_WORKSPACE_TOOLS: ReadonlySet<string> = new Set(['read_file', 'list_dir', 'search_files']);
 export const CHAT_TOOL_DEFINITIONS: ModelToolDefinition[] = [
   {
     type: 'function',
@@ -51,6 +51,23 @@ export const CHAT_TOOL_DEFINITIONS: ModelToolDefinition[] = [
       name: 'list_dir',
       description: 'List the entries (files and directories) of a directory inside the current workspace. Use "." for the workspace root.',
       parameters: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', default: '.' } } },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_files',
+      description: 'Find a literal text string (case-insensitive) across workspace files. Returns file, line number, and matching line. Skips node_modules, .git, dist, and build folders. Use read_file with offset to read around a match.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          query: { type: 'string', description: 'Text to find.' },
+          path: { type: 'string', default: '.', description: 'Folder to search under, relative to the workspace root.' },
+          limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum matches to return (default 50).' },
+        },
+        required: ['query'],
+      },
     },
   },
   WRITE_FILE_TOOL_DEFINITION,

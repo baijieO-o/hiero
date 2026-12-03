@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { createEditFileTool, createListDirTool, createReadFileTool, createWriteFileTool } from './basic-tools.js';
+import { createEditFileTool, createListDirTool, createReadFileTool, createSearchFilesTool, createWriteFileTool } from './basic-tools.js';
 import { createWebFetchTool, createWebSearchTool } from './web-tools.js';
 import { BrowserSessions, createBrowserActionTools, createBrowserReadTools } from './browser-session.js';
 import { registerLoadSkillTool } from './skill-tool.js';
@@ -55,6 +55,7 @@ export function createChatToolGateway(deps: ChatToolGatewayDeps, workspacePath: 
   tools.setCategoryRules(normalizeCategoryRules(categoryRules));
   tools.register(createReadFileTool(workspacePath));
   tools.register(createListDirTool(workspacePath));
+  tools.register(createSearchFilesTool(workspacePath));
   tools.register(createWriteFileTool(workspacePath, deps.writeSnapshots));
   tools.register(createEditFileTool(workspacePath, deps.writeSnapshots));
   tools.register(createWebSearchTool(process.env.HIERO_BRAVE_API_KEY));
