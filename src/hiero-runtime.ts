@@ -885,7 +885,7 @@ export class HieroRuntime {
   /** Skill edits always need the operator's approval, even in auto mode. */
   private async requireSkillApproval(toolName: string, summary: string, input: unknown): Promise<void> {
     const decision = await this.approvals.request(toolName, summary, input);
-    if (!decision.approved) throw new Error('操作员拒绝了该技能修改，或审批已超时。');
+    if (!decision.approved) throw new Error(decision.timed_out ? '技能修改审批已超时，未执行任何修改。' : '操作员拒绝了该技能修改。');
   }
 
   /** One code index per workspace, built lazily and refreshed on demand. */
