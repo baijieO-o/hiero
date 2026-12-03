@@ -47,12 +47,39 @@ export function canDelegate(limits: Pick<SubagentSettings, 'maxConcurrent' | 'ma
   return delegatedThisTurn < limits.maxConcurrent && delegatedChatTotal < limits.maxPerChat;
 }
 
+/** Optional structured fields a parent can attach to a delegation so the sub-agent knows what "done" means. */
+const DELEGATE_BRIEF_PROPERTIES = {
+  goal: { type: 'string', description: 'Optional one-sentence goal. Appears at the top of the sub-agent brief.' },
+  paths: { type: 'array', items: { type: 'string' }, description: 'Optional workspace paths the sub-agent is expected to touch or read.' },
+  constraints: { type: 'array', items: { type: 'string' }, description: 'Optional rules the sub-agent must respect, such as what not to change.' },
+  acceptance: { type: 'array', items: { type: 'string' }, description: 'Optional checks that define completion, such as a test command or an observable result.' },
+};
+
+export interface DelegateBrief {
+  task: string;
+  goal?: string;
+  paths?: string[];
+  constraints?: string[];
+  acceptance?: string[];
+}
+
+/** Combines the free-form task with any structured brief fields into the text the sub-agent receives. */
+export function composeDelegateTask(brief: DelegateBrief): string {
+  const sections: string[] = [];
+  if (brief.goal) sections.push(`Goal: ${brief.goal}`);
+  sections.push(`Task: ${brief.task}`);
+  if (brief.paths?.length) sections.push(`Paths:\n${brief.paths.map((item) => `- ${item}`).join('\n')}`);
+  if (brief.constraints?.length) sections.push(`Constraints:\n${brief.constraints.map((item) => `- ${item}`).join('\n')}`);
+  if (brief.acceptance?.length) sections.push(`Acceptance criteria (report whether each is met):\n${brief.acceptance.map((item) => `- ${item}`).join('\n')}`);
+  return sections.join('\n\n');
+}
+
 export const DELEGATE_READ_TOOL_DEFINITION: ModelToolDefinition = {
   type: 'function',
   function: {
     name: 'delegate_read',
     description: 'Hand a self-contained research question to a read-only sub-agent. It can only use read_file, list_dir and memory_recall, and returns a short summary. Use it for broad exploration that would otherwise fill your context.',
-    parameters: { type: 'object', additionalProperties: false, properties: { task: { type: 'string', description: 'The question or exploration goal, self-contained.' } }, required: ['task'] },
+    parameters: { type: 'object', additionalProperties: false, properties: { task: { type: 'string', description: 'The question or exploration goal, self-contained.' }, ...DELEGATE_BRIEF_PROPERTIES }, required: ['task'] },
   },
 };
 
@@ -61,7 +88,7 @@ export const DELEGATE_WRITE_TOOL_DEFINITION: ModelToolDefinition = {
   function: {
     name: 'delegate_write',
     description: 'Hand a self-contained file-editing task to a sub-agent. It can read and write workspace files (write_file needs user approval in strict mode) and returns a short summary. It cannot change memory or delegate further.',
-    parameters: { type: 'object', additionalProperties: false, properties: { task: { type: 'string', description: 'The editing goal, self-contained, including target file paths.' } }, required: ['task'] },
+    parameters: { type: 'object', additionalProperties: false, properties: { task: { type: 'string', description: 'The editing goal, self-contained, including target file paths.' }, ...DELEGATE_BRIEF_PROPERTIES }, required: ['task'] },
   },
 };
 
@@ -76,6 +103,7 @@ export const DELEGATE_TASK_TOOL_DEFINITION: ModelToolDefinition = {
       properties: {
         task: { type: 'string', description: 'The goal, self-contained, including any paths or identifiers it needs.' },
         tools: { type: 'string', description: 'Optional capability query used to find external tools for the sub-agent. Omit it to use workspace tools only.' },
+        ...DELEGATE_BRIEF_PROPERTIES,
       },
       required: ['task'],
     },
@@ -93,6 +121,8 @@ export interface ReadOnlySubagentOptions {
   /** Model for this sub-agent's calls. Undefined keeps the task's own model configuration. */
   model?: string;
   goal: string;
+  /** Full text the sub-agent receives, from composeDelegateTask. Falls back to goal. */
+  brief?: string;
   signal?: AbortSignal;
   maxTurns?: number;
   resultLimit?: number;
@@ -140,6 +170,7 @@ const WRITE_TOOLS = new Set(['write_file', 'edit_file']);
  */
 export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptions): Promise<SubagentRunReport> {
   const { modelGateway, toolGateway, allowedTools, goal, signal } = options;
+  const brief = options.brief ?? goal;
   const task: TaskContract = options.model
     ? { ...options.task, model_config: { preferred_model: options.model, fallback_chain: [] } }
     : options.task;
@@ -148,7 +179,7 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
   const allowed = new Set(allowedTools.map((tool) => tool.function.name));
   const messages: ModelMessage[] = [
     { role: 'system', content: options.systemPrompt ?? 'You are a read-only research sub-agent. Use the tools to investigate, then reply with a concise final answer (under 300 words). You cannot modify files.' },
-    { role: 'user', content: goal },
+    { role: 'user', content: brief },
   ];
 
   const calls: SubagentRunReport['calls'] = [];
@@ -182,7 +213,7 @@ export async function runReadOnlySubagentDetailed(options: ReadOnlySubagentOptio
       checkpoint('budget_exceeded');
       return report('budget_exceeded', `子代理因${exceeded}而停止，任务未完成。`, ['预算耗尽；请核对已修改的文件后决定是否继续。']);
     }
-    const response: ModelResponse = await modelGateway.complete(task, { prompt: goal, messages, tools: allowedTools, ...(signal ? { signal } : {}) });
+    const response: ModelResponse = await modelGateway.complete(task, { prompt: brief, messages, tools: allowedTools, ...(signal ? { signal } : {}) });
     tokensUsed += (response.usage?.input_tokens ?? 0) + (response.usage?.output_tokens ?? 0);
     if (!response.tool_calls || response.tool_calls.length === 0) {
       checkpoint('completed');

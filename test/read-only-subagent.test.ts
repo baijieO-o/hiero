@@ -4,7 +4,7 @@ import type { TaskContract } from '../src/contracts.js';
 import type { ModelGateway, ModelResponse, ModelToolDefinition } from '../src/model-gateway.js';
 import { ToolGateway } from '../src/tool-gateway.js';
 import { z } from 'zod';
-import { canDelegate, DELEGATE_TASK_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagent, runReadOnlySubagentDetailed } from '../src/read-only-subagent.js';
+import { canDelegate, composeDelegateTask, DELEGATE_TASK_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagent, runReadOnlySubagentDetailed } from '../src/read-only-subagent.js';
 
 const task: TaskContract = {
   task_id: 't',
@@ -137,9 +137,19 @@ test('general sub-agent runs an external tool it was given through the gateway',
 
 test('delegate_task is a distinct tool that accepts a task and an optional tools query', () => {
   const properties = DELEGATE_TASK_TOOL_DEFINITION.function.parameters as { properties: Record<string, unknown>; required: string[] };
-  assert.deepEqual(Object.keys(properties.properties).sort(), ['task', 'tools']);
+  assert.deepEqual(Object.keys(properties.properties).sort(), ['acceptance', 'constraints', 'goal', 'paths', 'task', 'tools']);
   assert.deepEqual(properties.required, ['task']);
   assert.equal(DELEGATE_TASK_TOOL_DEFINITION.function.name, 'delegate_task');
+});
+
+test('composeDelegateTask includes goal, paths, constraints and acceptance criteria', () => {
+  const text = composeDelegateTask({ task: 'fix bug', goal: 'stop the crash', paths: ['src/a.ts'], constraints: ['no API change'], acceptance: ['npm test passes'] });
+  assert.match(text, /Goal: stop the crash/);
+  assert.match(text, /Task: fix bug/);
+  assert.match(text, /- src\/a\.ts/);
+  assert.match(text, /- no API change/);
+  assert.match(text, /- npm test passes/);
+  assert.equal(composeDelegateTask({ task: 'only task' }), 'Task: only task');
 });
 
 test('sub-agent aborts when the signal is already cancelled', async () => {

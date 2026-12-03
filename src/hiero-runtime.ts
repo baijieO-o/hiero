@@ -93,7 +93,7 @@ import { ChatTrace, isToolErrorResult, summarizeForTrace } from './chat-trace.js
 import { ChatSteerQueue, steerMessage } from './chat-steer.js';
 import { appendChatTrace, listChatTraces } from './trace-store.js';
 import { LONG_REPLY_THRESHOLD, saveLongReply } from './reply-store.js';
-import { canDelegate, DELEGATE_READ_TOOL_DEFINITION, DELEGATE_TASK_TOOL_DEFINITION, DELEGATE_WRITE_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagentDetailed, type SubagentSettings } from './read-only-subagent.js';
+import { canDelegate, composeDelegateTask, type DelegateBrief, DELEGATE_READ_TOOL_DEFINITION, DELEGATE_TASK_TOOL_DEFINITION, DELEGATE_WRITE_TOOL_DEFINITION, normalizeSubagentSettings, runReadOnlySubagentDetailed, type SubagentSettings } from './read-only-subagent.js';
 import { listDirectory, pickFolder, readTextFile, runCommand } from './workspace-services.js';
 import { runVerification, VERIFY_COMMAND_PREFIX } from './verification.js';
 import { buildTaskStatus, hasUnwrittenCode } from './task-status.js';
@@ -242,6 +242,13 @@ export function resolveChatWorkspace(workspace: string | undefined, allowedRoots
 
 
 /** Strips message history, which can be large, from a sub-task record before it is shown to the model or the HTTP API. */
+/** Keeps only non-empty strings from an optional array argument; returns undefined when nothing usable is left. */
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim());
+  return items.length ? items : undefined;
+}
+
 function summarizeSubtask(record: SubtaskRecord) {
   return {
     subtask_id: record.subtask_id,
@@ -1673,13 +1680,23 @@ export class HieroRuntime {
     if (signal.aborted) subtaskAbort.abort();
     else signal.addEventListener('abort', forwardAbort, { once: true });
     try {
-      const args = JSON.parse(rawArguments) as { task?: unknown; tools?: unknown };
+      const args = JSON.parse(rawArguments) as { task?: unknown; tools?: unknown; goal?: unknown; paths?: unknown; constraints?: unknown; acceptance?: unknown };
       const goal = typeof args.task === 'string' ? args.task.trim() : '';
       const toolName = mode === 'write' ? 'delegate_write' : mode === 'general' ? 'delegate_task' : 'delegate_read';
       if (!goal) return JSON.stringify({ error: `${toolName} requires a non-empty task.` });
+      const paths = stringList(args.paths);
+      const constraints = stringList(args.constraints);
+      const acceptance = stringList(args.acceptance);
+      const brief: DelegateBrief = {
+        task: goal,
+        ...(typeof args.goal === 'string' && args.goal.trim() ? { goal: args.goal.trim() } : {}),
+        ...(paths ? { paths } : {}),
+        ...(constraints ? { constraints } : {}),
+        ...(acceptance ? { acceptance } : {}),
+      };
       // General and write sub-agents can change files or reach external tools, so the operator approves the whole delegation outside auto mode.
       if ((mode === 'general' || mode === 'write') && task.permission_mode !== 'auto') {
-        const decision = await this.requestToolApproval(toolName, { task: goal, tools: args.tools });
+        const decision = await this.requestToolApproval(toolName, { ...brief, tools: args.tools });
         if (signal.aborted) return JSON.stringify({ error: `${toolName} was cancelled before it started.` });
         if (!decision.approved) {
           return JSON.stringify({ error: decision.timed_out ? `${toolName} approval timed out; nothing was run.` : `${toolName} was denied by the operator.` });
@@ -1699,7 +1716,7 @@ export class HieroRuntime {
       this.liveSubtasks.set(subtaskId, subtaskAbort);
       const subagentModel = this.modelForKind('subagent');
       const report = await runReadOnlySubagentDetailed({
-        modelGateway: this.gateway, toolGateway, allowedTools, task, goal, signal: subtaskAbort.signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit,
+        modelGateway: this.gateway, toolGateway, allowedTools, task, goal, brief: composeDelegateTask(brief), signal: subtaskAbort.signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit,
         ...(subagentModel ? { model: subagentModel } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
         hashFile: (path) => hashFileContent(resolve(workspacePath, path)),
