@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -11,7 +12,7 @@ import { AgentStateMachine, AgentState } from './state-machine.js';
 import { StateStore, type SubtaskRecord } from './state-store.js';
 import { decideRecovery, hashFileContent } from './subtask-recovery.js';
 import { ModelGateway, RoutedModelGateway, parseModelProtocol, parseProviderList, parseTokenList, type CompletionGateway, type ModelProtocol } from './model-gateway.js';
-import { ToolGateway, type ApprovalHook } from './tool-gateway.js';
+import { ToolGateway, RunResourceLeases, type ApprovalHook } from './tool-gateway.js';
 import { createChatToolGateway, hitlBreakpointsFromEnv } from './chat-tool-gateway.js';
 export { hitlBreakpointsFromEnv };
 import { CapabilityRouter } from './capability-router.js';
@@ -47,7 +48,7 @@ import { SecretStore, type SecretName } from './secret-store.js';
 import { parseTaskModelOverrides, resolveTaskModel, TASK_MODEL_KINDS, type TaskModelKind, type TaskModelOverrides } from './task-model-selection.js';
 import { checkCommandPolicy, parsePermissionMode } from './permission-policy.js';
 import { normalizeCategoryRules } from './tool-category-policy.js';
-import { ApprovalBroker, type ApprovalDecision } from './approval-broker.js';
+import { ApprovalBroker, type ApprovalDecision, type ApprovalContext } from './approval-broker.js';
 import { checkForUpdate, type UpdateStatus } from './update-check.js';
 import { AskUserBroker, type AskUserField, type AskUserResult } from './ask-user-broker.js';
 import { createScheduledTask, defaultSchedulesPath, dueTasks, loadSchedules, nextRunAfter, saveSchedules, type ScheduledTask } from './scheduled-tasks.js';
@@ -86,7 +87,7 @@ import { createWebFetchTool, createWebSearchTool, fetchWebPage } from './web-too
 import { BrowserSessions, createBrowserActionTools, createBrowserReadTools } from './browser-session.js';
 import { LOAD_SKILL_TOOL_DEFINITION, registerLoadSkillTool } from './skill-tool.js';
 import { CodeIndex, createSymbolSearchTool } from './code-index.js';
-import { paramsForModel, ConfigWatcher } from './config.js';
+import { paramsForModel, ConfigWatcher, type HieroConfig } from './config.js';
 import { Telemetry } from './telemetry.js';
 import { readUsageStats } from './usage-stats.js';
 import { ChatTrace, isToolErrorResult, summarizeForTrace } from './chat-trace.js';
@@ -327,7 +328,7 @@ function isChatCancelRequest(message: unknown): message is ChatCancelRequest {
   return typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'chat_cancel' && typeof (message as { request_id?: unknown }).request_id === 'string';
 }
 
-interface ChatAttachRequest { type: 'chat_attach'; request_id: string }
+interface ChatAttachRequest { type: 'chat_attach'; request_id: string; last_event_seq?: number }
 
 function isChatAttachRequest(message: unknown): message is ChatAttachRequest {
   return typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'chat_attach' && typeof (message as { request_id?: unknown }).request_id === 'string';
@@ -336,6 +337,10 @@ function isChatAttachRequest(message: unknown): message is ChatAttachRequest {
 /** Events for one chat request. They are kept after the client disconnects so a reconnecting client can replay them. */
 interface ChatRunBuffer {
   events: string[];
+  gateway: CompletionGateway;
+  subagentModel: string | undefined;
+  compactModel: string | undefined;
+  conversationId?: string;
   client: WebSocket | undefined;
   finished: boolean;
   finishedAt?: number;
@@ -417,8 +422,10 @@ function parseAskUserArgs(rawArguments: string): { message: string; fields: AskU
   return { message: args.message, fields };
 }
 
-function isWriteRollbackRequest(message: unknown): boolean {
-  return typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'write_rollback';
+function isWriteRollbackRequest(message: unknown): message is { type: 'write_rollback'; request_id?: string } {
+  if (typeof message !== 'object' || message === null) return false;
+  const candidate = message as { type?: unknown; request_id?: unknown };
+  return candidate.type === 'write_rollback' && (candidate.request_id === undefined || typeof candidate.request_id === 'string');
 }
 
 type GitRequest =
@@ -457,10 +464,10 @@ function isProcessRequest(message: unknown): message is { type: 'process_start';
   return false;
 }
 
-function isFileRevertRequest(message: unknown): message is { type: 'file_revert'; workspace: string; path: string } {
+function isFileRevertRequest(message: unknown): message is { type: 'file_revert'; workspace: string; path: string; request_id?: string } {
   if (typeof message !== 'object' || message === null) return false;
-  const candidate = message as { type?: unknown; workspace?: unknown; path?: unknown };
-  return candidate.type === 'file_revert' && typeof candidate.workspace === 'string' && typeof candidate.path === 'string';
+  const candidate = message as { type?: unknown; workspace?: unknown; path?: unknown; request_id?: unknown };
+  return candidate.type === 'file_revert' && typeof candidate.workspace === 'string' && typeof candidate.path === 'string' && (candidate.request_id === undefined || typeof candidate.request_id === 'string');
 }
 
 export type ScheduleRequest =
@@ -567,6 +574,10 @@ export class HieroRuntime {
   });
   secrets = new SecretStore(join(homedir(), '.hiero'));
   private readonly writeSnapshots = new WriteSnapshotStore(join(homedir(), '.hiero', 'write-snapshots.json'));
+  private readonly resourceLeases = new RunResourceLeases();
+  private readonly workflowControllers = new Set<AbortController>();
+  private readonly modelConfigContext = new AsyncLocalStorage<HieroConfig>();
+  private readonly runRouters = new Map<string, CapabilityRouter>();
   /** Re-read on each call so edits to the allowlist file apply without restarting the backend. */
   private allowedWorkspaceRoots(): string[] {
     return loadAllowlist(defaultAllowlistPath(), process.cwd());
@@ -623,14 +634,28 @@ export class HieroRuntime {
     });
     this.processes = new ProcessManager(4000, () => this.runtime.broadcast({ type: 'PROCESS_STATE', payload: { processes: this.processes.list() } }), processesPath);
     this.runtime.onTransition = (transition) => this.currentTaskId && this.stateStore.recordTransition(this.currentTaskId, transition.from, transition.to);
-    this.approvals = new ApprovalBroker((request) => this.runtime.broadcast({ type: 'APPROVAL_REQUIRED', payload: request }));
-    this.askUsers = new AskUserBroker((request) => this.runtime.broadcast({ type: 'ASK_USER_REQUIRED', payload: request }));
+    this.approvals = new ApprovalBroker((request) => {
+      this.runtime.broadcast({ type: 'APPROVAL_REQUIRED', payload: request });
+      this.syncApprovalStatus();
+    }, 120_000, (approval_id) => {
+      this.runtime.broadcast({ type: 'APPROVAL_SETTLED', payload: { approval_id } });
+      this.syncApprovalStatus();
+    });
+    this.askUsers = new AskUserBroker((request) => {
+      this.runtime.broadcast({ type: 'ASK_USER_REQUIRED', payload: request });
+      this.syncApprovalStatus();
+    }, 120_000, (ask_id) => {
+      this.runtime.broadcast({ type: 'ASK_USER_SETTLED', payload: { ask_id } });
+      this.syncApprovalStatus();
+    });
     this.gateway = this.createGateway();
     this.workflow = this.createWorkflow();
     this.runtime.onMessage(async (message, client) => {
-      if (isApprovalResponse(message)) this.approvals.respond(message.payload.approval_id, message.payload.approved, message.payload.accepted_hunks);
+      if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'approval_pending') this.runtime.send({ type: 'APPROVAL_PENDING', payload: { requests: this.approvals.pendingRequests() } }, client);
+      else if (isApprovalResponse(message)) this.approvals.respond(message.payload.approval_id, message.payload.approved, message.payload.accepted_hunks);
+      else if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'ask_user_pending') this.runtime.send({ type: 'ASK_USER_PENDING', payload: { requests: this.askUsers.pendingRequests() } }, client);
       else if (isAskUserResponse(message)) this.askUsers.respond(message.payload.ask_id, message.payload.status === 'submitted' ? { status: 'submitted', values: message.payload.values ?? {} } : { status: 'declined' });
-      else if (isWriteRollbackRequest(message)) await this.handleWriteRollback(client);
+      else if (isWriteRollbackRequest(message)) await this.handleWriteRollback(client, message.request_id);
       else if (isFileRevertRequest(message)) await this.handleFileRevert(message, client);
       else if (isConversationWorktreeRequest(message)) await this.handleConversationWorktree(message, client);
       else if (isGitRequest(message)) await this.handleGit(message, client);
@@ -646,7 +671,7 @@ export class HieroRuntime {
         this.browserSessions.setAgentPaused(message.paused);
         this.runtime.broadcast({ type: 'BROWSER_AGENT_STATE', payload: { paused: this.browserSessions.isAgentPaused() } });
       }
-      else if (isChatAttachRequest(message)) this.attachChat(message.request_id, client);
+      else if (isChatAttachRequest(message)) this.attachChat(message.request_id, client, message.last_event_seq);
       else if (isChatUsageRequest(message)) await this.handleChatUsage(message, client);
       else if (isUsageStatsRequest(message)) this.runtime.send({ type: 'USAGE_STATS', payload: { request_id: message.request_id, ...readUsageStats(this.configWatcher.current().logging.file) } }, client);
       else if (isChatCompactRequest(message)) await this.handleChatCompact(message, client);
@@ -663,6 +688,7 @@ export class HieroRuntime {
       else if (isWorkspaceRequest(message)) await this.handleWorkspaceRequest(message, client);
       else if (isModelSettingsSave(message)) {
         try {
+          if (this.activeChats.size > 0 || this.currentTaskId) throw new Error('运行期间不能更改模型配置，请等待运行结束。');
           const payload = this.saveModelSettings(message.payload);
           this.runtime.send({ type: 'SETTINGS_SAVE_RESULT', payload: { ok: true, settings: payload } }, client);
         } catch (cause) {
@@ -674,9 +700,10 @@ export class HieroRuntime {
   }
 
   /** Rewinds agent file writes. Files a human changed after the agent wrote them are skipped and reported as RBK-006. */
-  private async handleWriteRollback(client: WebSocket): Promise<void> {
+  private async handleWriteRollback(client: WebSocket, requestId?: string): Promise<void> {
     try {
-      const result = await this.writeSnapshots.rollback();
+      if (this.currentTaskId || (requestId ? this.activeChats.has(requestId) : this.activeChats.size > 0)) throw new Error('目标运行尚未结束，不能回滚文件。');
+      const result = await (requestId ? this.writeSnapshots.forRun(requestId) : this.writeSnapshots).rollback();
       const warning = result.skipped.length > 0 ? humanModifiedWarning(result.skipped).record : undefined;
       this.runtime.send({ type: 'ROLLBACK_RESULT', payload: { ok: true, restored: result.restored, skipped: result.skipped, warning } }, client);
     } catch (cause) {
@@ -688,6 +715,7 @@ export class HieroRuntime {
   private async handleConversationWorktree(request: { type: 'worktree_merge' | 'worktree_remove'; workspace: string; conversation_id: string; force?: boolean }, client: WebSocket): Promise<void> {
     const reply = (payload: { ok: boolean; message?: string; outcome?: unknown }) => this.runtime.send({ type: 'WORKTREE_RESULT', payload: { action: request.type, conversation_id: request.conversation_id, ...payload } }, client);
     try {
+      if (this.activeChats.size > 0) throw new Error('运行期间不能合并或移除工作树。');
       const root = this.workspaceFor(request.workspace);
       if (request.type === 'worktree_merge') {
         reply({ ok: true, outcome: await mergeConversationWorktree(root, request.conversation_id) });
@@ -705,6 +733,7 @@ export class HieroRuntime {
     const reply = (payload: { ok: boolean; message?: string | undefined; data?: unknown }) =>
       this.runtime.send({ type: 'GIT_RESULT', payload: { action: request.type, ...payload } }, client);
     try {
+      if (this.activeChats.size > 0 && (request.type === 'git_commit' || request.type === 'git_push')) throw new Error('运行期间不能提交或推送工作区。');
       const root = this.workspaceFor(request.workspace);
       if (request.type === 'git_status') reply({ ok: true, data: await getGitStatus(root) });
       else if (request.type === 'git_diff') reply({ ok: true, data: await getGitDiff(root, request.path) });
@@ -742,12 +771,13 @@ export class HieroRuntime {
   }
 
   /** Reverts one file the agent changed in this task. Same human-edit check as the full rollback. */
-  private async handleFileRevert(request: { workspace: string; path: string }, client: WebSocket): Promise<void> {
+  private async handleFileRevert(request: { workspace: string; path: string; request_id?: string }, client: WebSocket): Promise<void> {
     const reply = (payload: { ok: true; status: 'restored' | 'skipped' } | { ok: false; message: string }) =>
       this.runtime.send({ type: 'FILE_REVERT_RESULT', payload: { path: request.path, ...payload } }, client);
     try {
+      if (this.currentTaskId || (request.request_id ? this.activeChats.has(request.request_id) : this.activeChats.size > 0)) throw new Error('目标运行尚未结束，不能还原文件。');
       const target = resolveWorkspacePath(this.workspaceFor(request.workspace), request.path);
-      const outcome = await this.writeSnapshots.revertFile(target);
+      const outcome = await (request.request_id ? this.writeSnapshots.forRun(request.request_id) : this.writeSnapshots).revertFile(target);
       if (outcome === 'unknown') reply({ ok: false, message: '该文件没有可还原的 agent 写入记录。' });
       else reply({ ok: true, status: outcome });
     } catch (cause) {
@@ -758,6 +788,9 @@ export class HieroRuntime {
   private async handleWorkspaceRequest(request: WorkspaceRequest, client: WebSocket): Promise<void> {
     const reply = (payload: Record<string, unknown>) => this.runtime.send({ type: 'WORKSPACE_RESULT', payload: { request_id: request.request_id, kind: request.type, ...payload } }, client);
     try {
+      if (this.activeChats.size > 0 && ['memory_save', 'deep_memory_delete', 'deep_memory_update', 'deep_memory_set_enabled', 'skill_save', 'skill_delete', 'term_exec'].includes(request.type)) {
+        throw new Error('聊天运行期间不能从管理面板修改共享资源，请等待运行结束。');
+      }
       if (request.type === 'folder_pick') {
         reply({ ok: true, path: await pickFolder(request.initialPath) });
         return;
@@ -803,7 +836,7 @@ export class HieroRuntime {
     setDeepMemoryEmbedder(embeddingConfig ? createEmbedder(embeddingConfig) : undefined);
     const maxTokens = Number.parseInt(process.env.HIERO_LLM_MAX_TOKENS ?? '', 10);
     const outputLimit = Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : undefined;
-    const paramsFor = (model: string | undefined) => paramsForModel(this.configWatcher.current(), model);
+    const paramsFor = (model: string | undefined) => paramsForModel(this.modelConfigContext.getStore() ?? this.configWatcher.current(), model);
     const onCall = (event: { model: string; ok: boolean; inputTokens?: number; outputTokens?: number }) => this.telemetry.record({ name: 'model.call', ...event });
     const globalConfig = { endpoint: process.env.HIERO_LLM_ENDPOINT ?? '', protocol: parseModelProtocol(process.env.HIERO_LLM_PROTOCOL) };
     const gateway = new ModelGateway(transportForProtocol(globalConfig, outputLimit, paramsFor), tokens, undefined, undefined, undefined, onCall);
@@ -824,11 +857,10 @@ export class HieroRuntime {
   }
 
   /** Summarizes older history with HIERO_COMPACT_MODEL (a cheap or local model) when set, otherwise the task-kind model. */
-  private createCompactor(keepRecent = DEFAULT_KEEP_RECENT): ContextCompactor {
-    const compactModel = process.env.HIERO_COMPACT_MODEL || this.modelForKind('compaction');
+  private createCompactor(keepRecent = DEFAULT_KEEP_RECENT, gateway = this.gateway, compactModel = process.env.HIERO_COMPACT_MODEL || this.modelForKind('compaction')): ContextCompactor {
     return new ContextCompactor(async (task, transcript) => {
       const summaryTask: TaskContract = { ...task, model_config: { preferred_model: compactModel ?? task.model_config.preferred_model, fallback_chain: [] } };
-      const response = await this.gateway.complete(summaryTask, { prompt: transcript });
+      const response = await gateway.complete(summaryTask, { prompt: transcript });
       return response.content;
     }, keepRecent);
   }
@@ -909,8 +941,8 @@ export class HieroRuntime {
     }
   }
 
-  private requestToolApproval(toolName: string, input: unknown): Promise<ApprovalDecision> {
-    return this.approvals.request(toolName, `执行不可逆工具：${toolName}`, input);
+  private requestToolApproval(toolName: string, input: unknown, context?: ApprovalContext): Promise<ApprovalDecision> {
+    return this.approvals.request(toolName, `执行不可逆工具：${toolName}`, input, context);
   }
 
   /** Skill edits always need the operator's approval, even in auto mode. */
@@ -933,7 +965,16 @@ export class HieroRuntime {
   private async proposeSkill(workspacePath: string, taskId: string, goal: string, evidence: readonly EvidenceRecord[]): Promise<void> {
     const candidate = buildSkillCandidate(evidence, { task_id: taskId, goal, generated_at: new Date().toISOString() });
     if (!candidate) return;
-    await promoteSkillWithApproval(this.approvals, workspacePath, candidate);
+    const owner = `skill-${taskId}`;
+    const controller = new AbortController();
+    this.workflowControllers.add(controller);
+    try {
+      await this.resourceLeases.acquire('browser-and-external-tools', owner, controller.signal);
+      await promoteSkillWithApproval({ request: (name, summary, input) => this.approvals.request(name, summary, input, { request_id: taskId, workspace: workspacePath, signal: controller.signal }) }, workspacePath, candidate);
+    } finally {
+      this.workflowControllers.delete(controller);
+      this.resourceLeases.release(owner);
+    }
   }
 
   private createWorkflow(workspacePath: string = process.cwd(), extra: Pick<WorkflowOptions, 'onCheckpoint' | 'resume'> = {}): AgentWorkflow {
@@ -1013,8 +1054,10 @@ export class HieroRuntime {
   /**
    * Writes endpoint/model/tokens to the local .env file and applies them to the running process.
    * An empty token field keeps the existing tokens so the UI never has to echo them back.
+   * Throws while a chat is running, because the running chat already read the old settings.
    */
   public saveModelSettings(input: ModelSettingsInput, root = process.cwd()): ReturnType<HieroRuntime['readModelSettings']> {
+    if (this.activeChats.size > 0 || this.currentTaskId) throw new Error('运行期间不能更改模型配置，请等待运行结束。');
     const protocol = parseModelProtocol(input.protocol);
     const endpoint = normalizeEndpointForProtocol(input.endpoint, protocol) || normalizeEndpointForProtocol(process.env.HIERO_LLM_ENDPOINT ?? '', protocol);
     const model = input.model.trim() || 'auto';
@@ -1051,6 +1094,7 @@ export class HieroRuntime {
   /** Saves the MCP config, then reconnects every enabled server and reports the result per server. */
   private async handleMcpConfigSave(input: unknown, client?: WebSocket): Promise<void> {
     try {
+      if (this.activeChats.size > 0) throw new Error('运行期间不能重配 MCP 连接。');
       const saved = saveMcpConfig(input);
       await this.applyMcpConfig(saved.servers);
       const statuses = this.hotPlug.mcpStatuses();
@@ -1079,6 +1123,7 @@ export class HieroRuntime {
    */
   private async handleHotPlug(message: HotPlugMessage, client?: WebSocket): Promise<void> {
     try {
+      if (message.type === 'hot_plug_set' && this.activeChats.size > 0) throw new Error('运行期间不能更改共享能力配置。');
       const kind = message.kind ?? 'mcp';
       if (message.type === 'hot_plug_set' && message.snowdome) {
         // Whole-config update, used for the global switch and the resident list.
@@ -1239,7 +1284,16 @@ export class HieroRuntime {
       },
       callTool: async (name, input) => {
         if (!this.hotPlug.isToolEnabled(name)) throw new Error(`工具已被热插拔关闭：${name}`);
-        return this.mcpClient.callTool(name, input);
+        const owner = `resident-${randomUUID()}`;
+        const controller = new AbortController();
+        this.workflowControllers.add(controller);
+        try {
+          await this.resourceLeases.acquire('browser-and-external-tools', owner, controller.signal);
+          return await this.mcpClient.callTool(name, input);
+        } finally {
+          this.workflowControllers.delete(controller);
+          this.resourceLeases.release(owner);
+        }
       },
     };
   }
@@ -1284,25 +1338,43 @@ export class HieroRuntime {
   }
 
   public async handleChat(request: RuntimeChatRequest, client?: WebSocket): Promise<void> {
+    const rejection = this.chatRuns.has(request.request_id)
+      ? '请求 ID 已存在，不能重复启动。'
+      : [...this.activeChats.keys()].some((id) => request.conversation_id ? this.chatRuns.get(id)?.conversationId === request.conversation_id : !this.chatRuns.get(id)?.conversationId) ? '该会话已有未结束运行。' : undefined;
+    if (rejection) {
+      if (client) this.runtime.send({ type: 'CHAT_ERROR', payload: { request_id: request.request_id, code: this.chatRuns.has(request.request_id) ? 'CHAT_DUPLICATE' : 'CHAT_BUSY', message: rejection } }, client);
+      console.warn(`[chat ${request.request_id}] rejected: ${rejection}`);
+      return;
+    }
     this.admitUiWorkspace(request.workspace);
     const model = request.model ?? process.env.HIERO_LLM_MODEL ?? 'auto';
     const controller = new AbortController();
     this.activeChats.set(request.request_id, controller);
     const steer = new ChatSteerQueue();
     this.chatSteers.set(request.request_id, steer);
-    const run: ChatRunBuffer = { events: [], client, finished: false };
+    const run: ChatRunBuffer = { events: [], gateway: this.gateway, subagentModel: undefined, compactModel: undefined, client, finished: false, ...(request.conversation_id ? { conversationId: request.conversation_id } : {}) };
     this.chatRuns.set(request.request_id, run);
     console.log(`[chat ${request.request_id}] start model=${model} client=${client ? 'attached' : 'none'}`);
     try {
+      const config = structuredClone(this.configWatcher.current());
+      const gateway = this.gateway;
+      run.gateway = { complete: (task, input) => this.modelConfigContext.run(config, () => gateway.complete(task, input)) };
+      run.subagentModel = this.modelForKind('subagent');
+      run.compactModel = process.env.HIERO_COMPACT_MODEL || this.modelForKind('compaction');
       await this.runChat(request, model, run, controller.signal, steer);
     } catch (cause) {
-      const record = this.machine.toErrorRecord(cause);
-      this.sendChat(request.request_id, run, { type: 'CHAT_ERROR', payload: { request_id: request.request_id, code: record.code, message: record.message } });
+      if (!controller.signal.aborted) {
+        const record = this.machine.toErrorRecord(cause);
+        this.sendChat(request.request_id, run, { type: 'CHAT_ERROR', payload: { request_id: request.request_id, code: record.code, message: record.message } });
+      }
     } finally {
       // Anything still queued never reached the model; tell the client instead of dropping it silently.
       for (const item of steer.close()) this.sendChat(request.request_id, run, { type: 'CHAT_STEER_REJECTED', payload: { request_id: request.request_id, steer_id: item.steer_id, reason: '运行已结束，未应用' } });
+      if (controller.signal.aborted) this.sendChat(request.request_id, run, { type: 'CHAT_CANCELLED', payload: { request_id: request.request_id } });
       this.chatSteers.delete(request.request_id);
       this.activeChats.delete(request.request_id);
+      this.resourceLeases.release(request.request_id);
+      this.runRouters.delete(request.request_id);
       run.finished = true;
       run.finishedAt = Date.now();
       run.client = undefined;
@@ -1314,25 +1386,38 @@ export class HieroRuntime {
    * Sends a chat event to the attached client and buffers it. Buffering means a client that reconnects
    * (for example after a page reload) can ask for the same request and receive everything it missed.
    */
+  private syncApprovalStatus(): void {
+    const waiting = new Set([...this.approvals.pendingRequests(), ...(this.askUsers?.pendingRequests() ?? [])].map((request) => request.request_id));
+    for (const [requestId, controller] of this.activeChats) {
+      const run = this.chatRuns.get(requestId);
+      if (run && !controller.signal.aborted) this.sendChat(requestId, run, { type: 'CHAT_RUN_STATUS', payload: { request_id: requestId, status: waiting.has(requestId) ? 'waiting_approval' : 'running' } });
+    }
+  }
+
   private sendChat(requestId: string, run: ChatRunBuffer, event: RuntimeEvent): void {
-    const message = JSON.stringify(event);
+    const routed = { ...event, payload: { ...event.payload, request_id: requestId, conversation_id: run.conversationId, seq: run.events.length + 1 } };
+    const message = JSON.stringify(routed);
     run.events.push(message);
-    if (run.client) this.runtime.send(event, run.client);
+    if (run.client) this.runtime.sendRawMessage(message, run.client);
     else if (!run.finished) console.log(`[chat ${requestId}] no client attached; buffered ${event.type}`);
     if (isCompletedChatEvent(event.type)) console.log(`[chat ${requestId}] ${event.type} (client ${run.client ? 'attached' : 'detached'})`);
   }
 
   /** Re-attaches a client to a chat run. Buffered events replay first, then new events stream to this client. */
-  private attachChat(requestId: string, client: WebSocket): void {
+  private attachChat(requestId: string, client: WebSocket, lastEventSeq = 0): void {
     const run = this.chatRuns.get(requestId);
     if (!run) {
       this.runtime.send({ type: 'CHAT_UNKNOWN', payload: { request_id: requestId } }, client);
       console.log(`[chat ${requestId}] attach: unknown or expired request`);
       return;
     }
+    if (!Number.isSafeInteger(lastEventSeq) || lastEventSeq < 0 || lastEventSeq > run.events.length) {
+      this.runtime.send({ type: 'CHAT_ERROR', payload: { request_id: requestId, code: 'CHAT_RECOVERY', message: '运行恢复游标无效，请刷新后重新附着。' } }, client);
+      return;
+    }
     run.client = run.finished ? undefined : client;
-    for (const message of run.events) this.runtime.sendRawMessage(message, client);
-    console.log(`[chat ${requestId}] attach: replayed ${run.events.length} events, ${run.finished ? 'run already finished' : 'run still active'}`);
+    for (const message of run.events.slice(lastEventSeq)) this.runtime.sendRawMessage(message, client);
+    console.log(`[chat ${requestId}] attach: replayed ${run.events.length - lastEventSeq} events, ${run.finished ? 'run already finished' : 'run still active'}`);
   }
 
   /** Drops finished runs after the retention window so memory does not grow without bound. */
@@ -1352,7 +1437,7 @@ export class HieroRuntime {
     const run = this.chatRuns.get(request.request_id);
     const plan = request.plan ? parsePlanSteps(request.plan) : undefined;
     const text = request.text.trim() || '用户修改了计划';
-    const item = steer?.push(request.steer_id, text, plan);
+    const item = this.activeChats.get(request.request_id)?.signal.aborted ? undefined : steer?.push(request.steer_id, text, plan);
     if (!steer || !item || !run) {
       this.runtime.send({ type: 'CHAT_STEER_REJECTED', payload: { request_id: request.request_id, steer_id: request.steer_id, reason: '该请求已结束' } }, client);
       return;
@@ -1367,24 +1452,17 @@ export class HieroRuntime {
     if (!controller) return false;
     console.log(`[chat ${requestId}] cancel requested`);
     controller.abort();
-    const run = this.chatRuns.get(requestId);
-    if (run) this.sendChat(requestId, run, { type: 'CHAT_CANCELLED', payload: { request_id: requestId } });
-    else this.runtime.send({ type: 'CHAT_CANCELLED', payload: { request_id: requestId } }, client);
+    // The terminal event is sent only after runChat has stopped, not while approval/tool work is still unwinding.
     return true;
   }
 
-  /** Each conversation works in its own git worktree; falls back to the plain folder if isolation is not possible. */
+  /** Git conversations use their own worktree; non-git folders follow the requested policy. */
   private async resolveConversationWorkspace(request: RuntimeChatRequest): Promise<string> {
     const root = this.workspaceFor(request.workspace);
     const id = typeof request.conversation_id === 'string' ? request.conversation_id : '';
     if (!id) return root;
     const policy: NonGitPolicy = request.non_git_policy === 'init' || request.non_git_policy === 'ask' ? request.non_git_policy : 'fallback';
-    try {
-      return (await ensureConversationWorktree(root, id, policy)).path;
-    } catch (error) {
-      console.warn('[worktree] isolation failed, using workspace directly:', error instanceof Error ? error.message : error);
-      return root;
-    }
+    return (await ensureConversationWorktree(root, id, policy)).path;
   }
 
   private async runChat(request: RuntimeChatRequest, model: string, run: ChatRunBuffer, signal: AbortSignal, steer: ChatSteerQueue): Promise<void> {
@@ -1405,12 +1483,14 @@ export class HieroRuntime {
     };
     const subagent = normalizeSubagentSettings(request.subagent);
     const toolDefinitions = chatToolDefinitions(subagent);
-    await this.capabilityRouter.discoverSkills(workspacePath).catch(() => undefined);
+    const router = new CapabilityRouter(this.mcpClient, (name) => this.hotPlug.isSkillEnabled(name));
+    await router.discoverSkills(workspacePath);
+    this.runRouters.set(requestId, router);
     const sharedContext = await sharedPagesContext(request.shared_urls);
-    const capabilityEntries = this.hotPlug.capabilityEntries(this.capabilityRouter.skillSummaries().map((skill) => skill.name), chatToolDefinitions(subagent).map((tool) => tool.function.name));
+    const capabilityEntries = this.hotPlug.capabilityEntries(router.skillSummaries().map((skill) => skill.name), chatToolDefinitions(subagent).map((tool) => tool.function.name));
     const mcpNames = new Set(this.hotPlug.mcpStatuses().map((status) => status.name));
     const capabilityBlock = [capabilityPromptBlock(capabilityEntries), mcpSearchGuidance(capabilityEntries, mcpNames)].filter(Boolean).join('\n');
-    const messages = await buildChatMessages(workspacePath, sharedContext ? withSharedContext(request.messages, sharedContext) : request.messages, request.compacted_summary, this.capabilityRouter.systemPromptMetadata(), request.conversation_id, capabilityBlock);
+    const messages = await buildChatMessages(workspacePath, sharedContext ? withSharedContext(request.messages, sharedContext) : request.messages, request.compacted_summary, router.systemPromptMetadata(), request.conversation_id, capabilityBlock);
     const trace = new ChatTrace();
     const sendTrace = () => emit({ type: 'CHAT_TRACE', payload: { request_id: request.request_id, events: trace.snapshot() } });
     try {
@@ -1428,8 +1508,9 @@ export class HieroRuntime {
       let planContinues = 0;
       let fileWrites = 0;
       // One gateway per chat turn: its registrations and policy depend only on this request.
-      const chatToolGateway = this.createChatToolGateway(workspacePath, true, request.category_rules, request.conversation_id);
-      const compactor = this.createCompactor();
+      const approvalContext: ApprovalContext = { request_id: request.request_id, conversation_id: request.conversation_id, workspace: workspacePath, signal };
+      const chatToolGateway = this.createChatToolGateway(workspacePath, true, request.category_rules, request.conversation_id, approvalContext);
+      const compactor = this.createCompactor(DEFAULT_KEEP_RECENT, run.gateway, run.compactModel ?? model);
       // Supplements queued during the run enter the context right before the next model call.
       // The plan of this run. Its step ids are kept across model revisions and user edits.
       let currentPlan: PlanStep[] = [];
@@ -1463,7 +1544,7 @@ export class HieroRuntime {
         }
         applySteers();
         const endModelCall = trace.begin('model_call', `模型调用 ${step + 1}`);
-        response = await this.gateway.complete(task, { prompt: '', messages, tools: toolDefinitions, onDelta, signal });
+        response = await run.gateway.complete(task, { prompt: '', messages, tools: toolDefinitions, onDelta, signal });
         track(response);
         endModelCall({ ok: true, detail: response.usage ? `输入 ${response.usage.input_tokens} / 输出 ${response.usage.output_tokens} tokens` : undefined });
         if (!response.tool_calls || response.tool_calls.length === 0) {
@@ -1503,11 +1584,11 @@ export class HieroRuntime {
           let result: string;
           if (isDelegate) {
             const mode = call.function.name === 'delegate_task' ? 'general' : call.function.name === 'delegate_write' ? 'write' : 'read';
-            result = await this.runDelegatedTask(mode, call.function.arguments, workspacePath, task, signal, subagent, request.category_rules, request.conversation_id);
+            result = await this.runDelegatedTask(mode, call.function.arguments, workspacePath, task, signal, subagent, request.category_rules, request.conversation_id, approvalContext);
           } else if (call.function.name === 'ask_user') {
-            result = await this.runAskUser(call.function.arguments, signal);
+            result = await this.runAskUser(call.function.arguments, signal, approvalContext);
           } else if (call.function.name === 'subtask') {
-            result = await this.runSubtaskTool(call.function.arguments);
+            result = await this.runSubtaskTool(call.function.arguments, task.task_id);
           } else if (call.function.name === 'update_plan') {
             const inputs = parsePlanArguments(call.function.arguments);
             if (inputs) {
@@ -1518,7 +1599,7 @@ export class HieroRuntime {
               result = JSON.stringify({ error: 'update_plan requires 1-20 steps, each with a non-empty title and status pending, in_progress, or done.' });
             }
           } else {
-            result = await this.runChatTool(chatToolGateway, call.function.name, call.function.arguments, task.permission_mode);
+            result = await this.runChatTool(chatToolGateway, call.function.name, call.function.arguments, task.permission_mode, signal);
           }
           endToolCall({ ok: !isToolErrorResult(result), detail: summarizeForTrace(result) });
           sendTrace();
@@ -1540,10 +1621,11 @@ export class HieroRuntime {
         }
         response = undefined;
       }
+      if (signal.aborted) return;
       if (!response) {
         applySteers();
         const endFinalCall = trace.begin('model_call', `模型调用 ${usage.calls + 1}`);
-        response = await this.gateway.complete(task, { prompt: '', messages, onDelta, signal });
+        response = await run.gateway.complete(task, { prompt: '', messages, onDelta, signal });
         track(response);
         endFinalCall({ ok: true, detail: response.usage ? `输入 ${response.usage.input_tokens} / 输出 ${response.usage.output_tokens} tokens` : undefined });
       }
@@ -1567,6 +1649,7 @@ export class HieroRuntime {
         produced: toolRuns > 0 ? `执行了 ${toolRuns} 次工具调用${fileWrites > 0 ? `，写入 ${fileWrites} 个文件` : ''}` : undefined,
         unfinished: incompleteReason,
       });
+      if (signal.aborted) return;
       if (longReply) {
         const note = `${longReply.summary}\n\n回复较长（${response.content.length} 字符），已保存到 \`${longReply.path}\`。`;
         emit({ type: 'CHAT_REPLY', payload: { request_id: request.request_id, content: note, model: response.model, usage, saved_path: longReply.path, status, verification } });
@@ -1585,23 +1668,30 @@ export class HieroRuntime {
   }
 
   /** Builds the per-chat tool set. Logic lives in chat-tool-gateway.ts; this binds the runtime-owned services. */
-  private createChatToolGateway(workspacePath: string, applyHotPlug = true, categoryRules?: unknown, conversationId?: string): ToolGateway {
-    return createChatToolGateway({
-      writeSnapshots: this.writeSnapshots,
+  private createChatToolGateway(workspacePath: string, applyHotPlug = true, categoryRules?: unknown, conversationId?: string, approvalContext?: ApprovalContext): ToolGateway {
+    const gateway = createChatToolGateway({
+      writeSnapshots: approvalContext ? this.writeSnapshots.forRun(approvalContext.request_id) : this.writeSnapshots,
       browserSessions: this.browserSessions,
-      capabilityRouter: this.capabilityRouter,
+      capabilityRouter: approvalContext ? this.runRouters.get(approvalContext.request_id) ?? this.capabilityRouter : this.capabilityRouter,
       codeIndexFor: (dir) => this.codeIndexFor(dir),
       processes: this.processes,
       hotPlug: this.hotPlug,
-      requestApproval: (toolName, input) => this.requestToolApproval(toolName, input),
-    }, workspacePath, { applyHotPlug, categoryRules, conversationId });
+      requestApproval: (toolName, input) => this.requestToolApproval(toolName, input, approvalContext),
+    }, workspacePath, { applyHotPlug, categoryRules, conversationId, requestId: approvalContext?.request_id });
+    if (approvalContext) gateway.setBeforeExecute(async (name) => {
+      const builtIn = CHAT_TOOL_DEFINITIONS.some((tool) => tool.function.name === name);
+      if (name.startsWith('browser_') || name === 'headless_extract' || name === 'memory_remember' || name === 'memory_append' || !builtIn) {
+        await this.resourceLeases.acquire('browser-and-external-tools', approvalContext.request_id, approvalContext.signal);
+      }
+    });
+    return gateway;
   }
 
   /** Pauses the chat turn until the operator answers the ask_user form. The answer is returned to the model as the tool result. */
-  private async runAskUser(rawArguments: string, signal: AbortSignal): Promise<string> {
+  private async runAskUser(rawArguments: string, signal: AbortSignal, context?: ApprovalContext): Promise<string> {
     const parsed = parseAskUserArgs(rawArguments);
     if (!parsed) return JSON.stringify({ error: 'ask_user requires message and 1-8 valid fields; enum/multi fields need options.' });
-    const answer: AskUserResult = await this.askUsers.ask(parsed.message, parsed.fields);
+    const answer: AskUserResult = await this.askUsers.ask(parsed.message, parsed.fields, context);
     if (signal.aborted) return JSON.stringify({ status: 'cancelled' });
     if (answer.status === 'submitted') return JSON.stringify({ status: 'submitted', values: answer.values });
     return JSON.stringify({ status: answer.status });
@@ -1623,7 +1713,7 @@ export class HieroRuntime {
   }
 
   /** Runs the subtask tool: list, get, recover, or cancel. Recover only checks hashes and never replays writes. */
-  public async runSubtaskTool(rawArguments: string): Promise<string> {
+  public async runSubtaskTool(rawArguments: string, parentTaskId?: string): Promise<string> {
     let args: { action?: unknown; subtask_id?: unknown; limit?: unknown };
     try {
       args = JSON.parse(rawArguments) as typeof args;
@@ -1631,10 +1721,11 @@ export class HieroRuntime {
       return JSON.stringify({ error: 'subtask arguments must be valid JSON.' });
     }
     const subtaskId = typeof args.subtask_id === 'string' ? args.subtask_id.trim() : '';
+    if (parentTaskId && subtaskId && this.stateStore.getSubtask(subtaskId)?.parent_task_id !== parentTaskId) return JSON.stringify({ error: 'Sub-task belongs to another run.' });
     switch (args.action) {
       case 'list': {
         const limit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? Math.min(50, Math.max(1, args.limit)) : 20;
-        return JSON.stringify({ subtasks: this.stateStore.listSubtasks(undefined, limit).map(summarizeSubtask) });
+        return JSON.stringify({ subtasks: this.stateStore.listSubtasks(parentTaskId, limit).map(summarizeSubtask) });
       }
       case 'get': {
         if (!subtaskId) return JSON.stringify({ error: 'subtask get requires subtask_id.' });
@@ -1671,7 +1762,7 @@ export class HieroRuntime {
     }
   }
 
-  private async runDelegatedTask(mode: 'read' | 'write' | 'general', rawArguments: string, workspacePath: string, task: TaskContract, signal: AbortSignal, settings: SubagentSettings, categoryRules?: unknown, conversationId?: string): Promise<string> {
+  private async runDelegatedTask(mode: 'read' | 'write' | 'general', rawArguments: string, workspacePath: string, task: TaskContract, signal: AbortSignal, settings: SubagentSettings, categoryRules?: unknown, conversationId?: string, approvalContext?: ApprovalContext): Promise<string> {
     const subtaskId = randomUUID();
     let subtaskCreated = false;
     // A per-subtask controller lets the subtask tool cancel a running delegation. It is forwarded from the chat signal.
@@ -1696,17 +1787,17 @@ export class HieroRuntime {
       };
       // General and write sub-agents can change files or reach external tools, so the operator approves the whole delegation outside auto mode.
       if ((mode === 'general' || mode === 'write') && task.permission_mode !== 'auto') {
-        const decision = await this.requestToolApproval(toolName, { ...brief, tools: args.tools });
+        const decision = await this.requestToolApproval(toolName, { ...brief, tools: args.tools }, approvalContext ? { ...approvalContext, signal: subtaskAbort.signal } : undefined);
         if (signal.aborted) return JSON.stringify({ error: `${toolName} was cancelled before it started.` });
         if (!decision.approved) {
           return JSON.stringify({ error: decision.timed_out ? `${toolName} approval timed out; nothing was run.` : `${toolName} was denied by the operator.` });
         }
       }
-      const toolGateway = this.createChatToolGateway(workspacePath, true, categoryRules, conversationId);
+      const toolGateway = this.createChatToolGateway(workspacePath, true, categoryRules, conversationId, approvalContext ? { ...approvalContext, signal: subtaskAbort.signal } : undefined);
       const allowlist = mode === 'write' || mode === 'general' ? WRITE_SUBAGENT_TOOLS : READ_ONLY_SUBAGENT_TOOLS;
       const allowedTools: ModelToolDefinition[] = CHAT_TOOL_DEFINITIONS.filter((tool) => allowlist.has(tool.function.name));
       if (mode === 'general' && typeof args.tools === 'string' && args.tools.trim()) {
-        allowedTools.push(...await this.capabilityRouter.registerTools(toolGateway, args.tools.trim()));
+        allowedTools.push(...await (approvalContext ? this.runRouters.get(approvalContext.request_id) ?? this.capabilityRouter : this.capabilityRouter).registerTools(toolGateway, args.tools.trim()));
       }
       const systemPrompt = mode === 'read'
         ? undefined
@@ -1714,9 +1805,10 @@ export class HieroRuntime {
       this.stateStore.createSubtask({ subtaskId, parentTaskId: task.task_id, workspacePath, mode, goal });
       subtaskCreated = true;
       this.liveSubtasks.set(subtaskId, subtaskAbort);
-      const subagentModel = this.modelForKind('subagent');
+      const parentRun = approvalContext ? this.chatRuns.get(approvalContext.request_id) : undefined;
+      const subagentModel = parentRun ? parentRun.subagentModel : this.modelForKind('subagent');
       const report = await runReadOnlySubagentDetailed({
-        modelGateway: this.gateway, toolGateway, allowedTools, task, goal, brief: composeDelegateTask(brief), signal: subtaskAbort.signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit,
+        modelGateway: parentRun?.gateway ?? this.gateway, toolGateway, allowedTools, task, goal, brief: composeDelegateTask(brief), signal: subtaskAbort.signal, maxTurns: settings.maxTurns, resultLimit: settings.resultLimit,
         ...(subagentModel ? { model: subagentModel } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
         hashFile: (path) => hashFileContent(resolve(workspacePath, path)),
@@ -1744,26 +1836,37 @@ export class HieroRuntime {
     }
   }
 
-  private async runChatTool(gateway: ToolGateway, name: string, rawArguments: string, mode: PermissionMode): Promise<string> {
+  private async runChatTool(gateway: ToolGateway, name: string, rawArguments: string, mode: PermissionMode, signal: AbortSignal): Promise<string> {
     try {
       const args = JSON.parse(rawArguments) as unknown;
-      const record = await gateway.execute(name, args, randomUUID(), mode);
+      const record = await gateway.execute(name, args, randomUUID(), mode, () => signal.aborted);
       return JSON.stringify(record.result);
     } catch (cause) {
       return JSON.stringify({ error: cause instanceof Error ? cause.message : String(cause) });
     }
   }
 
-  public async handleMessage(message: RuntimeTaskRequest): Promise<TaskRunResult | undefined> {
+  public async handleMessage(message: RuntimeTaskRequest, queueSignal?: AbortSignal): Promise<TaskRunResult | undefined> {
     if (message.extension?.github_url) {
+      if (this.activeChats.size > 0) {
+        this.runtime.reportError(new Error('聊天运行期间不能安装扩展，请等待运行结束。'));
+        return undefined;
+      }
       const result = await this.systemAgent.install(message.extension.github_url, message.extension.install_root).catch((cause): SystemAgentError => ({ type: 'ERROR', request_id: 'unknown', error: { code: 'SYS-001', level: 'blocker', message: cause instanceof Error ? cause.message : String(cause), suggestion: 'Inspect the extension repository and retry.' } }));
       if (result.type === 'ERROR') this.runtime.broadcast({ type: 'ERROR', payload: result.error as ErrorRecord });
       else this.runtime.broadcast({ type: 'EXTENSION_READY', payload: { request_id: result.request_id, plugin_path: result.plugin_path, mcp_config_path: result.mcp_config_path } });
       return undefined;
     }
     if (!message.goal?.trim()) return undefined;
+    const resourceOwner = `workflow-${randomUUID()}`;
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (queueSignal?.aborted) controller.abort();
+    else queueSignal?.addEventListener('abort', abort, { once: true });
+    this.workflowControllers.add(controller);
     let taskIdForCleanup: string | undefined;
     try {
+      await this.resourceLeases.acquire('browser-and-external-tools', resourceOwner, controller.signal);
       const resumable = message.resume_task_id ? this.stateStore.getTask(message.resume_task_id) : undefined;
       const checkpoint = resumable?.status === 'interrupted' ? this.stateStore.latestCheckpoint(resumable.task_id) : undefined;
       if (message.resume_task_id && !checkpoint) throw new Error(`Task ${message.resume_task_id} has no checkpoint to resume from.`);
@@ -1806,6 +1909,7 @@ export class HieroRuntime {
       const outcome = useBranches
         ? await this.runBranchCandidates(task, goal, chatTools, branchWidth)
         : await workflow.run(task, goal, chatTools);
+      if (this.abandonedTaskIds.delete(task.task_id)) return { task_id: task.task_id, status: 'failed', summary: '定时检查已因超时被放弃' };
       if ('handoff' in outcome) {
         this.runtime.completeState(AgentState.Handoff);
         const reason = outcome.handoff.completed_steps?.join('; ') || 'verification did not pass';
@@ -1819,19 +1923,21 @@ export class HieroRuntime {
       const after = await snapshotTextFiles(task.workspace_path);
       for (const diff of await diffSnapshots(before, after)) this.runtime.broadcast({ type: 'FILE_DIFF', payload: { ...diff, workspace: task.workspace_path } });
       this.runtime.completeState(AgentState.Verify);
-      // A run abandoned by the wall-clock limit was already marked failed; do not let it overwrite that.
-      if (this.abandonedTaskIds.delete(task.task_id)) return { task_id: task.task_id, status: 'failed', summary: '定时检查已因超时被放弃' };
       this.stateStore.finishTask(task.task_id, 'completed');
       // Skill promotion waits for operator approval; it runs in the background so the task result is not delayed.
       void this.proposeSkill(task.workspace_path, task.task_id, goal, outcome.evidence).catch((cause: unknown) => this.runtime.reportError(cause));
       return { task_id: task.task_id, status: 'completed', summary: outcome.response.content ?? '' };
     } catch (cause) {
-      const failedTaskId = this.currentTaskId;
-      if (failedTaskId && failedTaskId === taskIdForCleanup && !this.abandonedTaskIds.has(failedTaskId)) this.stateStore.finishTask(failedTaskId, 'failed');
+      const failedTaskId = taskIdForCleanup;
+      if (failedTaskId && !this.abandonedTaskIds.has(failedTaskId)) this.stateStore.finishTask(failedTaskId, 'failed');
       this.runtime.reportError(cause);
       return failedTaskId ? { task_id: failedTaskId, status: 'failed', summary: cause instanceof Error ? cause.message : String(cause) } : undefined;
     } finally {
       if (this.currentTaskId === taskIdForCleanup) this.currentTaskId = undefined;
+      this.resourceLeases.release(resourceOwner);
+      if (taskIdForCleanup) this.abandonedTaskIds.delete(taskIdForCleanup);
+      this.workflowControllers.delete(controller);
+      queueSignal?.removeEventListener('abort', abort);
     }
   }
 
@@ -1888,23 +1994,23 @@ export class HieroRuntime {
     }
   }
 
-  /** Marks the running task failed and frees the slot so later schedules can run. The stuck call itself is not interrupted. */
-  private abortCurrentTask(): void {
+  /** Marks only the target failed; its shared-resource slot stays occupied until execution actually ends. */
+  private abortCurrentTask(expectedId: string): void {
     const taskId = this.currentTaskId;
-    if (!taskId) return;
+    if (!taskId || taskId !== expectedId) return;
     this.abandonedTaskIds.add(taskId);
     this.stateStore.finishTask(taskId, 'failed');
-    this.currentTaskId = undefined;
   }
 
   /** Runs one scheduled goal under the wall-clock limit. A timeout or error is reported as `failed` with the reason. */
   public async runScheduledTask(goal: string, acceptanceCriteria: string[]): Promise<TaskRunResult | undefined> {
-    let abandonedId: string | undefined;
+    const taskId = randomUUID();
+    const controller = new AbortController();
     return withWallClockLimit(
-      this.handleMessage({ goal, scheduled: true, task: { acceptance_criteria: acceptanceCriteria, budget_envelope: { max_tokens: SCHEDULED_MAX_CONTEXT_TOKENS, max_time_ms: 120_000 } } }),
+      this.handleMessage({ goal, scheduled: true, task: { task_id: taskId, acceptance_criteria: acceptanceCriteria, budget_envelope: { max_tokens: SCHEDULED_MAX_CONTEXT_TOKENS, max_time_ms: 120_000 } } }, controller.signal),
       this.scheduledWallClockMs,
-      () => { abandonedId = this.currentTaskId; this.abortCurrentTask(); },
-    ).catch((cause): TaskRunResult => ({ task_id: abandonedId ?? randomUUID(), status: 'failed', summary: `定时检查超时或异常：${cause instanceof Error ? cause.message : String(cause)}` }));
+      () => { controller.abort(); this.abortCurrentTask(taskId); },
+    ).catch((cause): TaskRunResult => ({ task_id: taskId, status: 'failed', summary: `定时检查超时或异常：${cause instanceof Error ? cause.message : String(cause)}` }));
   }
 
   /** Runs every enabled schedule that is due, then advances its next run time. Runs are sequential to avoid overlapping agent tasks. */
@@ -1932,6 +2038,8 @@ export class HieroRuntime {
 
   public async close(): Promise<void> {
     if (this.scheduleTimer) clearInterval(this.scheduleTimer);
+    for (const controller of this.activeChats.values()) controller.abort();
+    for (const controller of this.workflowControllers) controller.abort();
     this.processes.stopAll();
     await this.hotPlug.disposeAll();
     await this.capabilityRouter.close();

@@ -1,11 +1,13 @@
 import { marked, type Tokens, type TokenizerAndRendererExtension } from 'marked';
 import DOMPurify from 'dompurify';
-import hljs from 'highlight.js/lib/common';
+import hljs from 'highlight.js';
 import katex from 'katex';
 
 marked.setOptions({ gfm: true, breaks: true });
 
 const DIAGRAM_LANGUAGES = new Set(['mermaid', 'markmap']);
+/** Blocks longer than this start collapsed. */
+const CODE_COLLAPSE_LINES = 24;
 
 /**
  * Splits highlighted HTML into per-line spans so each line can fade in and get a line number.
@@ -36,7 +38,13 @@ const renderer = {
     const known = language && hljs.getLanguage(language);
     const highlighted = known ? hljs.highlight(text, { language }).value : escapeHtml(text);
     const langClass = language ? ` class="language-${escapeHtml(language)} hljs"` : '';
-    return `<div class="code-block"><div class="code-block-head"><span class="code-block-lang">${escapeHtml(label)}</span><button type="button" class="code-copy" data-copy-code>复制</button></div><pre><code${langClass}>${splitHighlightedLines(highlighted)}</code></pre></div>\n`;
+    const lineCount = text.split('\n').length;
+    const collapsible = lineCount > CODE_COLLAPSE_LINES;
+    const collapseAttr = collapsible ? ' data-collapsible data-collapsed="true"' : '';
+    const collapseButton = collapsible
+      ? `<button type="button" class="code-action" data-code-toggle aria-expanded="false" aria-label="展开代码（共 ${lineCount} 行）">展开 · ${lineCount} 行</button>`
+      : '';
+    return `<div class="code-block" role="group" aria-label="${escapeHtml(label)} 代码"${collapseAttr}><div class="code-block-head"><span class="code-block-lang">${escapeHtml(label)}</span><div class="code-block-actions">${collapseButton}<button type="button" class="code-action" data-code-fullscreen aria-label="全屏查看代码">全屏</button><button type="button" class="code-action" data-copy-code aria-label="复制代码">复制</button></div></div><pre tabindex="0"><code${langClass}>${splitHighlightedLines(highlighted)}</code></pre></div>\n`;
   },
   image({ href, title, text }: { href: string; title?: string | null; text: string }): string {
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
@@ -157,6 +165,16 @@ export function renderPartialMarkdown(source: string): string {
 /** Copies the code of a clicked copy button. Returns true when the click was handled. */
 export function handleCodeCopy(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
+  const toggle = target.closest<HTMLButtonElement>('button[data-code-toggle]');
+  if (toggle) {
+    toggleCodeCollapse(toggle);
+    return true;
+  }
+  const fullscreen = target.closest<HTMLButtonElement>('button[data-code-fullscreen]');
+  if (fullscreen) {
+    openCodeFullscreen(fullscreen.closest('.code-block'));
+    return true;
+  }
   const button = target.closest<HTMLButtonElement>('button[data-copy-code]');
   if (!button) return false;
   const code = button.closest('.code-block')?.querySelector('code')?.textContent ?? '';
@@ -165,4 +183,40 @@ export function handleCodeCopy(target: EventTarget | null): boolean {
     window.setTimeout(() => { button.textContent = '复制'; }, 1500);
   });
   return true;
+}
+
+function toggleCodeCollapse(button: HTMLButtonElement): void {
+  const block = button.closest<HTMLElement>('.code-block');
+  if (!block) return;
+  const collapsed = block.dataset.collapsed !== 'true';
+  block.dataset.collapsed = String(collapsed);
+  button.setAttribute('aria-expanded', String(!collapsed));
+  const lines = block.querySelectorAll('.code-line').length;
+  button.textContent = collapsed ? `展开 · ${lines} 行` : '收起';
+  button.setAttribute('aria-label', collapsed ? `展开代码（共 ${lines} 行）` : '收起代码');
+}
+
+/** Opens a block in a native modal dialog, which gives focus trapping and Esc handling. */
+function openCodeFullscreen(block: HTMLElement | null | undefined): void {
+  if (!block) return;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'code-fullscreen';
+  dialog.setAttribute('aria-label', block.querySelector('.code-block-lang')?.textContent ?? '代码');
+  const clone = block.cloneNode(true) as HTMLElement;
+  clone.removeAttribute('data-collapsed');
+  clone.querySelector('.code-block-actions [data-code-fullscreen]')?.remove();
+  clone.querySelector('.code-block-actions [data-code-toggle]')?.remove();
+  dialog.appendChild(clone);
+  dialog.addEventListener('click', (event) => handleCodeCopy(event.target));
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'code-action code-fullscreen-close';
+  close.textContent = '关闭';
+  close.setAttribute('aria-label', '关闭全屏代码');
+  close.addEventListener('click', () => dialog.close());
+  clone.querySelector('.code-block-actions')?.prepend(close);
+  dialog.addEventListener('close', () => dialog.remove());
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  close.focus();
 }

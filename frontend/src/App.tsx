@@ -3,7 +3,7 @@ import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockvie
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { useShallow } from 'zustand/react/shallow';
-import type { ReactElement } from 'react';
+import type { ReactElement, SetStateAction } from 'react';
 import { usePreferences, useSubagentPreferences, useWorkspacePreferences, applyPreferenceTheme } from './settings';
 import { clearConsoleEntries, evaluateInPage, getDevtoolsSnapshot, subscribeDevtools } from './devtools';
 import { handleCodeCopy, renderMarkdown, renderPartialMarkdown, splitStreamingBlocks } from './markdown';
@@ -373,9 +373,10 @@ const HOT_EDGE_PX = 6;
 const HOT_EDGE_HIDE_DELAY_MS = 400;
 const TIMESTAMP_IDLE_HIDE_MS = 1500;
 
-interface ChatState {
-  conversations: Conversation[];
-  activeId: string;
+interface ChatRunState {
+  requestId: string;
+  conversationId: string;
+  status: 'running' | 'waiting_approval' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
   pending: boolean;
   /** Ordered text and tool segments for the reply in progress. Only the streaming bubble subscribes to this. */
   streamingSegments: ChatSegment[];
@@ -384,7 +385,25 @@ interface ChatState {
   /** The step plan the model published with update_plan for the latest run. Empty when the run did not plan. */
   plan: PlanStep[];
   error: string | null;
-  compacting: boolean;
+  lastEventSeq: number;
+}
+
+const EMPTY_SEGMENTS: ChatSegment[] = [];
+const EMPTY_STEERS: ChatSteer[] = [];
+const EMPTY_PLAN: PlanStep[] = [];
+
+function viewedRun(state: ChatState): ChatRunState | undefined {
+  const id = state.activeRunByConversationId[state.activeId];
+  return id ? state.runsByRequestId[id] : Object.values(state.runsByRequestId).findLast((run) => run.conversationId === state.activeId);
+}
+
+interface ChatState {
+  conversations: Conversation[];
+  activeId: string;
+  runsByRequestId: Record<string, ChatRunState>;
+  activeRunByConversationId: Record<string, string>;
+  compactingByConversationId: Record<string, boolean>;
+  errorsByConversationId: Record<string, string | null>;
   /** Latest context usage per conversation id, requested when the session info panel opens. */
   contextUsage: Record<string, ContextUsageView>;
   requestContextUsage: (conversationId: string) => void;
@@ -408,11 +427,11 @@ interface ChatState {
   editAndResend: (messageIndex: number, text: string) => void;
   send:  (text: string, images?: string[], sharedUrls?: string[], taskCard?: { acceptance_criteria: string[]; budget_envelope: { max_tokens: number; max_time_ms: number } }) => void;
   retry: () => void;
-  cancel: () => void;
+  cancel: (requestId: string) => void;
   /** Adds a supplement to the run in progress; it takes effect at the next model call. */
-  steer: (text: string) => void;
+  steer: (requestId: string, text: string) => void;
   /** Replaces the whole plan of the run in progress; the edit takes effect at the next model call. */
-  steerPlan: (steps: Array<{ title: string; status: PlanStepStatus }>) => void;
+  steerPlan: (requestId: string, steps: Array<{ title: string; status: PlanStepStatus }>) => void;
 }
 
 /** A user supplement sent during a run. `queued` waits for the backend; `applied` is in the model context; `rejected` was not used. */
@@ -449,70 +468,86 @@ function createConversation(): Conversation {
 const lastPersisted = new Map<string, string>();
 /** Remembers the in-flight chat request so a page reload can re-attach to it. */
 const ACTIVE_REQUEST_KEY = 'hiero-active-request';
+const ACTIVE_REQUESTS_KEY = 'hiero-active-requests';
 const RECONNECT_RETRY_MS = 1500;
 
-function readActiveRequest(): { conversationId: string; requestId: string } | null {
+function readActiveRequests(): Array<{ conversationId: string; requestId: string; cancelRequested: boolean }> {
   try {
-    const raw = localStorage.getItem(ACTIVE_REQUEST_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { conversationId?: unknown; requestId?: unknown };
-    return typeof parsed.conversationId === 'string' && typeof parsed.requestId === 'string'
-      ? { conversationId: parsed.conversationId, requestId: parsed.requestId }
-      : null;
-  } catch {
-    return null;
+    const raw = localStorage.getItem(ACTIVE_REQUESTS_KEY) ?? localStorage.getItem(ACTIVE_REQUEST_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return (Array.isArray(parsed) ? parsed : [parsed]).flatMap((item: unknown) => {
+      if (!item || typeof item !== 'object' || !('conversationId' in item) || !('requestId' in item) || typeof item.conversationId !== 'string' || typeof item.requestId !== 'string') throw new Error('运行恢复记录格式无效');
+      return [{ conversationId: item.conversationId, requestId: item.requestId, cancelRequested: 'cancelRequested' in item && item.cancelRequested === true }];
+    });
+  } catch (cause) {
+    console.error('无法读取运行恢复记录', cause);
+    return [];
   }
 }
 
-function writeActiveRequest(request: { conversationId: string; requestId: string } | null): void {
-  if (request) localStorage.setItem(ACTIVE_REQUEST_KEY, JSON.stringify(request));
-  else localStorage.removeItem(ACTIVE_REQUEST_KEY);
+function writeActiveRequests(requests: Iterable<{ conversationId: string; requestId: string; cancelRequested?: boolean }>): void {
+  localStorage.setItem(ACTIVE_REQUESTS_KEY, JSON.stringify(Array.from(requests, ({ conversationId, requestId, cancelRequested }) => ({ conversationId, requestId, cancelRequested }))));
+  localStorage.removeItem(ACTIVE_REQUEST_KEY);
 }
 
 const useChatStore = create<ChatState>()(persist((set, get) => {
   let socket: WebSocket | null = null;
-  let activeRequest: { conversationId: string; requestId: string } | null = null;
+  const requests = new Map<string, { conversationId: string; requestId: string; cancelRequested?: boolean; pendingFiles: string[]; pendingTrace?: TraceEvent[]; deltaBuffer: string; deltaFrame?: number; textBreak: boolean }>();
+  const updateRun = (requestId: string, change: Partial<ChatRunState> | ((run: ChatRunState) => Partial<ChatRunState>)) => set((state) => {
+    const run = state.runsByRequestId[requestId];
+    if (!run) return state;
+    const updated = { ...run, ...(typeof change === 'function' ? change(run) : change) };
+    if (!updated.pending) sentOnSocket.delete(requestId);
+    const active = { ...state.activeRunByConversationId };
+    if (!updated.pending && active[run.conversationId] === requestId) delete active[run.conversationId];
+    return { runsByRequestId: { ...state.runsByRequestId, [requestId]: updated }, activeRunByConversationId: active };
+  });
+  const setError = (conversationId: string, error: string | null) => set((state) => ({ errorsByConversationId: { ...state.errorsByConversationId, [conversationId]: error } }));
+  const currentRunning = () => !!get().activeRunByConversationId[get().activeId];
   // The request whose chat message was queued on the socket; onopen must not re-attach it.
-  let sentOnSocket: string | null = null;
-  let pendingFiles: string[] = [];
-  let pendingTrace: TraceEvent[] | undefined;
-  let lastFailedSend: { text: string; images: string[]; sharedUrls: string[]; taskCard?: { acceptance_criteria: string[]; budget_envelope: { max_tokens: number; max_time_ms: number } } } | null = null;
+  const sentOnSocket = new Set<string>();
+  const failedSends = new Map<string, { text: string; images: string[]; sharedUrls: string[]; taskCard?: { acceptance_criteria: string[]; budget_envelope: { max_tokens: number; max_time_ms: number } } }>();
   /** Deltas arrive per token; they are merged and written to the store at most once per animation frame. */
-  let deltaBuffer = '';
-  let deltaFrame: number | undefined;
   /** Set after a tool call or reset so the next delta opens a new text segment instead of extending the previous one. */
-  let textBreak = false;
-  const flushDeltas = () => {
-    if (deltaFrame !== undefined) {
-      cancelAnimationFrame(deltaFrame);
-      deltaFrame = undefined;
+  const flushDeltas = (requestId: string) => {
+    const request = requests.get(requestId);
+    if (!request) return;
+    if (request.deltaFrame !== undefined) {
+      cancelAnimationFrame(request.deltaFrame);
+      request.deltaFrame = undefined;
     }
-    if (!deltaBuffer) return;
-    const text = deltaBuffer;
-    deltaBuffer = '';
-    const startNew = textBreak;
-    textBreak = false;
-    set((state) => ({
+    if (!request.deltaBuffer) return;
+    const text = request.deltaBuffer;
+    request.deltaBuffer = '';
+    const startNew = request.textBreak;
+    request.textBreak = false;
+    updateRun(requestId, (state) => ({
       streamingSegments: startNew
         ? [...state.streamingSegments, { kind: 'text', text }]
         : appendTextSegment(state.streamingSegments, text),
     }));
   };
-  const queueDelta = (text: string) => {
-    deltaBuffer += text;
-    if (deltaFrame === undefined) deltaFrame = requestAnimationFrame(() => { deltaFrame = undefined; flushDeltas(); });
+  const queueDelta = (requestId: string, text: string) => {
+    const request = requests.get(requestId);
+    if (!request) return;
+    request.deltaBuffer += text;
+    if (request.deltaFrame === undefined) request.deltaFrame = requestAnimationFrame(() => { request.deltaFrame = undefined; flushDeltas(requestId); });
   };
-  const discardDeltas = () => {
-    deltaBuffer = '';
-    if (deltaFrame !== undefined) cancelAnimationFrame(deltaFrame);
-    deltaFrame = undefined;
+  const discardDeltas = (requestId: string) => {
+    const request = requests.get(requestId);
+    if (!request) return;
+    request.deltaBuffer = '';
+    if (request.deltaFrame !== undefined) cancelAnimationFrame(request.deltaFrame);
+    request.deltaFrame = undefined;
   };
   /** Turns the in-flight stream into a finished assistant message and clears the stream state. */
-  const finishStream = (extra: Partial<ChatMessage>): ChatMessage => {
-    flushDeltas();
-    const segments = get().streamingSegments;
+  const finishStream = (requestId: string, extra: Partial<ChatMessage>): ChatMessage => {
+    flushDeltas(requestId);
+    const request = requests.get(requestId)!;
+    const segments = get().runsByRequestId[requestId]!.streamingSegments;
     const summary = summarizeSegments(segments);
-    const files = pendingFiles.length > 0 ? [...new Set(pendingFiles)] : undefined;
+    const files = request.pendingFiles.length > 0 ? [...new Set(request.pendingFiles)] : undefined;
     const message: ChatMessage = {
       role: 'assistant',
       content: summary.content,
@@ -522,8 +557,8 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
       completedAt: Date.now(),
       ...extra,
     };
-    pendingFiles = [];
-    pendingTrace = undefined;
+    request.pendingFiles = [];
+    request.pendingTrace = undefined;
     return message;
   };
   /** Usage and compaction requests are independent of chat turns, so they are matched by request id here. */
@@ -563,9 +598,9 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
       if (title) updateConversation(pending.conversationId, (conv) => (conv.titleSource === 'manual' ? conv : { ...conv, title, titleSource: 'auto' }));
       return;
     }
-    set({ compacting: false });
+    set((state) => ({ compactingByConversationId: { ...state.compactingByConversationId, [pending.conversationId]: false } }));
     if (message.payload?.ok === false) {
-      set({ error: typeof message.payload?.message === 'string' ? message.payload.message : '压缩失败' });
+      setError(pending.conversationId, typeof message.payload?.message === 'string' ? message.payload.message : '压缩失败');
       return;
     }
     const summary = typeof message.payload?.summary === 'string' ? message.payload.summary : '';
@@ -577,7 +612,7 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
       const divider: ChatMessage = { role: 'assistant', content: '', compactedMarker: true, completedAt: Date.now() };
       return { ...conv, compactedSummary: summary, compactedUpTo: upTo, messages: insertDivider(conv.messages, upTo, divider), updatedAt: Date.now() };
     });
-    set({ error: null });
+    setError(pending.conversationId, null);
   };
   const ensureSocket = (): WebSocket => {
     if (socket && socket.readyState <= WebSocket.OPEN) return socket;
@@ -609,85 +644,112 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
         return;
       }
       const requestId = typeof message.payload?.request_id === 'string' ? message.payload.request_id : '';
-      if (!activeRequest || activeRequest.requestId !== requestId) return;
-      const conversationId = activeRequest.conversationId;
-      if (message.type === 'CHAT_DELTA') {
+      const request = requests.get(requestId);
+      if (!request || !get().runsByRequestId[requestId]?.pending) return;
+      const conversationId = request.conversationId;
+      const eventConversation = message.payload?.conversation_id;
+      if (typeof eventConversation === 'string' && eventConversation !== conversationId) {
+        updateRun(requestId, { error: '运行事件的会话标识不匹配，已拒绝应用。' });
+        return;
+      }
+      const seq = message.payload?.seq;
+      if (typeof seq === 'number') {
+        const lastSeq = get().runsByRequestId[requestId]!.lastEventSeq;
+        if (seq <= lastSeq) return;
+        if (!Number.isSafeInteger(seq) || seq !== lastSeq + 1) {
+          updateRun(requestId, { error: '运行事件不连续，正在重新附着…' });
+          next.send(JSON.stringify({ type: 'chat_attach', request_id: requestId, last_event_seq: lastSeq }));
+          return;
+        }
+        updateRun(requestId, { lastEventSeq: seq, error: null });
+      }
+      if (message.type === 'CHAT_RUN_STATUS') {
+        if (get().runsByRequestId[requestId]?.status !== 'cancelling' && (message.payload?.status === 'running' || message.payload?.status === 'waiting_approval')) updateRun(requestId, { status: message.payload.status });
+      } else if (message.type === 'CHAT_DELTA') {
         const text = typeof message.payload?.text === 'string' ? message.payload.text : '';
-        queueDelta(text);
+        queueDelta(requestId, text);
       } else if (message.type === 'CHAT_RESET') {
         // A reset ends the current text run; the next delta starts a new text segment.
-        flushDeltas();
-        textBreak = true;
+        flushDeltas(requestId);
+        request.textBreak = true;
       } else if (message.type === 'CHAT_TOOL') {
-        flushDeltas();
-        textBreak = true;
+        flushDeltas(requestId);
+        request.textBreak = true;
         const name = typeof message.payload?.name === 'string' ? message.payload.name : '';
         const args = typeof message.payload?.arguments === 'string' ? message.payload.arguments : '{}';
         const result = typeof message.payload?.result === 'string' ? message.payload.result : '';
-        set((state) => ({ streamingSegments: [...state.streamingSegments, { kind: 'tool', step: { name, arguments: args, result } }] }));
+        updateRun(requestId, (state) => ({ streamingSegments: [...state.streamingSegments, { kind: 'tool', step: { name, arguments: args, result } }] }));
         if (name === 'read_file') {
           const path = readPathArgument(args);
-          if (path) pendingFiles.push(path);
+          if (path) request.pendingFiles.push(path);
         }
       } else if (message.type === 'CHAT_TRACE') {
-        pendingTrace = parseTraceEvents(message.payload?.events);
+        request.pendingTrace = parseTraceEvents(message.payload?.events);
       } else if (message.type === 'CHAT_REPLY') {
         const replied = typeof message.payload?.content === 'string' ? message.payload.content : undefined;
         const usage = parseChatUsage(message.payload?.usage);
         const model = typeof message.payload?.model === 'string' ? message.payload.model : undefined;
-        const trace = pendingTrace;
-        const requestId = activeRequest.requestId;
+        const trace = request.pendingTrace;
         const savedPath = typeof message.payload?.saved_path === 'string' ? message.payload.saved_path : undefined;
         const status = parseReplyStatus(message.payload?.status);
-        if (savedPath) pendingFiles.push(savedPath);
-        const finished = finishStream({ usage, model, trace, requestId });
+        if (savedPath) request.pendingFiles.push(savedPath);
+        const finished = finishStream(requestId, { usage, model, trace, requestId });
         if (status) finished.status = status;
         // The final reply text is authoritative; replace the last text segment when the server sends it.
         if (replied !== undefined) finished.content = replied;
-        updateConversation(conversationId, (conv) => ({ ...conv, messages: [...conv.messages, finished], updatedAt: Date.now() }));
-        activeRequest = null;
-        writeActiveRequest(null);
-        set({ pending: false, streamingSegments: [], steers: [], plan: [], error: null });
+        updateConversation(conversationId, (conv) => ({ ...conv, messages: conv.messages.some((item) => item.requestId === requestId) ? conv.messages : [...conv.messages, finished], updatedAt: Date.now() }));
+        requests.delete(requestId);
+        writeActiveRequests(requests.values());
+        updateRun(requestId, { pending: false, status: 'completed', streamingSegments: [], steers: [], plan: [], error: null });
+        failedSends.delete(conversationId);
         requestConversationTitle(conversationId, replied ?? finished.content);
       } else if (message.type === 'CHAT_PLAN') {
-        set({ plan: parsePlanSteps(message.payload?.steps) });
+        updateRun(requestId, { plan: parsePlanSteps(message.payload?.steps) });
       } else if (message.type === 'CHAT_STEER_APPLIED' || message.type === 'CHAT_STEER_REJECTED') {
         const steerId = typeof message.payload?.steer_id === 'string' ? message.payload.steer_id : '';
         const applied = message.type === 'CHAT_STEER_APPLIED';
         const reason = typeof message.payload?.reason === 'string' ? message.payload.reason : undefined;
-        set((state) => ({
+        updateRun(requestId, (state) => ({
           steers: state.steers.map((steer) => steer.id === steerId ? { ...steer, status: applied ? 'applied' : 'rejected', ...(reason ? { reason } : {}) } : steer),
         }));
       } else if (message.type === 'CHAT_CANCELLED') {
-        const finished = finishStream({});
+        const finished = finishStream(requestId, { requestId });
         const partial = finished.content.trim();
         if (partial || finished.steps) {
-          updateConversation(conversationId, (conv) => ({ ...conv, messages: [...conv.messages, finished], updatedAt: Date.now() }));
+          updateConversation(conversationId, (conv) => ({ ...conv, messages: conv.messages.some((item) => item.requestId === requestId) ? conv.messages : [...conv.messages, finished], updatedAt: Date.now() }));
         }
-        lastFailedSend = null;
-        activeRequest = null;
-        writeActiveRequest(null);
-        set({ pending: false, streamingSegments: [], steers: [], plan: [], error: null });
+        failedSends.delete(conversationId);
+        requests.delete(requestId);
+        writeActiveRequests(requests.values());
+        updateRun(requestId, { pending: false, status: 'cancelled', streamingSegments: [], steers: [], plan: [], error: null });
       } else if (message.type === 'CHAT_UNKNOWN') {
         // The backend no longer has this run (it restarted or the record expired), so nothing can be recovered.
-        lastFailedSend = null;
-        pendingFiles = [];
-        pendingTrace = undefined;
-        discardDeltas();
-        activeRequest = null;
-        writeActiveRequest(null);
-        set({ pending: false, streamingSegments: [], steers: [], plan: [], error: '未找到该请求的记录，可能后端已重启，请重试。' });
+        discardDeltas(requestId);
+        requests.delete(requestId);
+        writeActiveRequests(requests.values());
+        updateRun(requestId, { pending: false, status: 'failed', streamingSegments: [], steers: [], plan: [], error: '未找到该请求的记录，可能后端已重启，请重试。' });
       } else if (message.type === 'CHAT_ERROR') {
         const rawDetail = typeof message.payload?.message === 'string' ? message.payload.message : '请求失败';
         const errorCode = typeof message.payload?.code === 'string' ? message.payload.code : '';
         const detail = errorCode ? `[${errorCode}] ${rawDetail}` : rawDetail;
-        lastFailedSend = null;
-        pendingFiles = [];
-        pendingTrace = undefined;
-        discardDeltas();
-        activeRequest = null;
-        writeActiveRequest(null);
-        set({ pending: false, streamingSegments: [], steers: [], plan: [], error: detail });
+        if (errorCode === 'CHAT_RECOVERY') {
+          discardDeltas(requestId);
+          request.pendingFiles = [];
+          request.pendingTrace = undefined;
+          request.textBreak = false;
+          updateRun(requestId, { lastEventSeq: 0, streamingSegments: [], plan: [], steers: [], error: detail });
+          next.send(JSON.stringify({ type: 'chat_attach', request_id: requestId, last_event_seq: 0 }));
+          return;
+        }
+        if (errorCode === 'CHAT_DUPLICATE') {
+          updateRun(requestId, { error: detail });
+          next.send(JSON.stringify({ type: 'chat_attach', request_id: requestId, last_event_seq: get().runsByRequestId[requestId]?.lastEventSeq ?? 0 }));
+          return;
+        }
+        discardDeltas(requestId);
+        requests.delete(requestId);
+        writeActiveRequests(requests.values());
+        updateRun(requestId, { pending: false, status: 'failed', streamingSegments: [], steers: [], plan: [], error: detail });
       }
     };
     // The backend keeps a chat run alive when the socket drops. On reconnect the pending request is re-attached
@@ -695,18 +757,21 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     const handleDisconnect = () => {
       if (socket !== next) return;
       socket = null;
-      sentOnSocket = null;
-      if (!activeRequest) return;
-      set({ error: '与后端的连接已断开，正在重连…' });
+      sentOnSocket.clear();
+      if (requests.size === 0) return;
+      for (const requestId of requests.keys()) updateRun(requestId, { error: '与后端的连接已断开，正在重连…' });
       window.setTimeout(() => {
-        if (activeRequest && (!socket || socket.readyState > WebSocket.OPEN)) ensureSocket();
+        if (requests.size > 0 && (!socket || socket.readyState > WebSocket.OPEN)) ensureSocket();
       }, RECONNECT_RETRY_MS);
     };
     next.onopen = () => {
-      if (socket !== next || !activeRequest) return;
+      if (socket !== next) return;
       // A request sent on this socket already starts its run; attaching it would race ahead of the chat message.
-      if (activeRequest.requestId === sentOnSocket) return;
-      next.send(JSON.stringify({ type: 'chat_attach', request_id: activeRequest.requestId }));
+      for (const request of requests.values()) {
+        if (sentOnSocket.has(request.requestId)) continue;
+        next.send(JSON.stringify({ type: 'chat_attach', request_id: request.requestId, last_event_seq: get().runsByRequestId[request.requestId]?.lastEventSeq ?? 0 }));
+        if (get().runsByRequestId[request.requestId]?.status === 'cancelling') next.send(JSON.stringify({ type: 'chat_cancel', request_id: request.requestId }));
+      }
     };
     next.onclose = handleDisconnect;
     next.onerror = handleDisconnect;
@@ -715,20 +780,18 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
   };
   const initial = createConversation();
   // A reload during a reply: restore the in-flight marker so the socket re-attaches and replays the run.
-  const restored = readActiveRequest();
-  if (restored) {
-    activeRequest = restored;
+  const restored = readActiveRequests();
+  for (const request of restored) requests.set(request.requestId, { ...request, pendingFiles: [], deltaBuffer: '', textBreak: false });
+  if (restored.length > 0) {
     window.setTimeout(() => ensureSocket(), 0);
   }
   return {
     conversations: [initial],
     activeId: initial.id,
-    pending: restored !== null,
-    streamingSegments: [],
-    steers: [],
-    plan: [],
-    error: null,
-    compacting: false,
+    runsByRequestId: Object.fromEntries(restored.map((request) => [request.requestId, { ...request, pending: true, status: request.cancelRequested ? 'cancelling' : 'running', streamingSegments: [], steers: [], plan: [], error: null, lastEventSeq: 0 }])),
+    activeRunByConversationId: Object.fromEntries(restored.map((request) => [request.conversationId, request.requestId])),
+    compactingByConversationId: {},
+    errorsByConversationId: {},
     contextUsage: {},
     browserPageToShare: null,
     shareBrowserPage: (url) => set({ browserPageToShare: url }),
@@ -759,12 +822,13 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     },
     compactConversation: (conversationId) => {
       const state = get();
-      if (state.pending || state.compacting) return;
+      if (state.activeRunByConversationId[conversationId] || state.compactingByConversationId[conversationId]) return;
       const conversation = state.conversations.find((conv) => conv.id === conversationId);
       if (!conversation) return;
       const requestId = `compact-${Date.now()}`;
       sideRequests.set(requestId, { kind: 'compact', conversationId });
-      set({ compacting: true, error: null });
+      set((current) => ({ compactingByConversationId: { ...current.compactingByConversationId, [conversationId]: true } }));
+      setError(conversationId, null);
       const { model, workspace } = state.options;
       const payload = JSON.stringify({ type: 'chat_compact', request_id: requestId, messages: sendableHistory(conversation), workspace, model, compacted_summary: conversation.compactedSummary });
       const target = ensureSocket();
@@ -774,11 +838,10 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     options: { model: readStoredDefaultModel(), permission: readStoredPermission(), workspace: '' },
     setOption: (key, value) => set((state) => ({ options: { ...state.options, [key]: value } })),
     newConversation: () => {
-      if (get().pending) return;
       const conv = createConversation();
-      set((state) => ({ conversations: [conv, ...state.conversations], activeId: conv.id, error: null }));
+      set((state) => ({ conversations: [conv, ...state.conversations], activeId: conv.id }));
     },
-    selectConversation: (id) => { if (!get().pending) set({ activeId: id, error: null }); },
+    selectConversation: (id) => { if (get().conversations.some((conv) => conv.id === id)) set({ activeId: id }); },
     renameConversation: (id, title) => {
       const trimmed = title.trim();
       if (trimmed) updateConversation(id, (conv) => ({ ...conv, title: trimmed, titleSource: 'manual' }));
@@ -786,8 +849,7 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     deleteConversation: (id) => get().deleteConversations([id]),
     deleteConversations: (ids) => {
       // The conversation with an in-flight request cannot be removed, otherwise its reply would have nowhere to land.
-      const blocked = get().pending ? activeRequest?.conversationId : undefined;
-      const targets = new Set(ids.filter((id) => id !== blocked));
+      const targets = new Set(ids.filter((id) => !get().activeRunByConversationId[id] && !get().compactingByConversationId[id]));
       if (targets.size === 0) return;
       set((state) => {
         const remaining = state.conversations.filter((conv) => !targets.has(conv.id));
@@ -803,7 +865,7 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
       updateConversation(id, (conv) => ({ ...conv, pinnedAt: conv.pinnedAt === undefined ? Date.now() : undefined }));
     },
     rewindConversation: (messageIndex) => {
-      if (get().pending) return;
+      if (get().activeRunByConversationId[get().activeId] || get().compactingByConversationId[get().activeId]) return;
       const state = get();
       const conversation = state.conversations.find((conv) => conv.id === state.activeId);
       if (!conversation || messageIndex < 0 || messageIndex >= conversation.messages.length) return;
@@ -817,10 +879,13 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
           ...(keepSummary ? {} : { compactedSummary: undefined, compactedUpTo: undefined }),
         };
       });
-      set({ error: null });
+      setError(conversation.id, null);
     },
     editAndResend: (messageIndex, text) => {
-      if (get().pending) return;
+      if (currentRunning()) {
+        setError(get().activeId, '仍有任务正在运行，暂不能编辑并重新发送。');
+        return;
+      }
       const trimmed = text.trim();
       const conversation = get().conversations.find((conv) => conv.id === get().activeId);
       const original = conversation?.messages[messageIndex];
@@ -832,7 +897,7 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
       get().send(trimmed, images ?? []);
     },
     forkConversation: (messageIndex) => {
-      if (get().pending) return;
+      if (get().activeRunByConversationId[get().activeId]) return;
       const state = get();
       const source = state.conversations.find((conv) => conv.id === state.activeId);
       if (!source || messageIndex < 0 || messageIndex >= source.messages.length) return;
@@ -844,20 +909,25 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
         messages: source.messages.slice(0, messageIndex),
         ...(keepSummary ? { compactedSummary: source.compactedSummary, compactedUpTo: source.compactedUpTo } : {}),
       };
-      set((current) => ({ conversations: [fork, ...current.conversations], activeId: fork.id, error: null }));
+      set((current) => ({ conversations: [fork, ...current.conversations], activeId: fork.id }));
     },
     send: (text, images = [], sharedUrls = [], taskCard) => {
       const trimmed = text.trim();
       const state = get();
-    if ((!trimmed && images.length === 0 && sharedUrls.length === 0) || state.pending) return;
+      if (!trimmed && images.length === 0 && sharedUrls.length === 0) return;
+      if (currentRunning() || state.compactingByConversationId[state.activeId]) {
+        setError(state.activeId, '当前会话正在运行或压缩，不能重复启动。');
+        return;
+      }
       const conversation = state.conversations.find((conv) => conv.id === state.activeId);
       if (!conversation) return;
-    lastFailedSend = { text: trimmed, images: [...images], sharedUrls: [...sharedUrls], taskCard };
+      failedSends.set(conversation.id, { text: trimmed, images: [...images], sharedUrls: [...sharedUrls], taskCard });
       const message: ChatMessage = { role: 'user', content: trimmed, ...(images.length > 0 ? { images } : {}) };
-      const requestId = `chat-${Date.now()}`;
-      activeRequest = { conversationId: conversation.id, requestId };
-      sentOnSocket = requestId;
-      writeActiveRequest(activeRequest);
+      const requestId = `chat-${crypto.randomUUID()}`;
+      const request = { conversationId: conversation.id, requestId, pendingFiles: [], deltaBuffer: '', textBreak: false };
+      requests.set(requestId, request);
+      sentOnSocket.add(requestId);
+      writeActiveRequests(requests.values());
       updateConversation(conversation.id, (conv) => ({
         ...conv,
         messages: [...conv.messages, message],
@@ -865,62 +935,53 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
         titleSource: conv.titleSource ?? 'auto',
         updatedAt: Date.now(),
       }));
-      pendingFiles = [];
-      discardDeltas();
-      textBreak = false;
-      set({ pending: true, streamingSegments: [], steers: [], plan: [], error: null });
+      set((current) => ({ runsByRequestId: { ...current.runsByRequestId, [requestId]: { requestId, conversationId: conversation.id, pending: true, status: 'running', streamingSegments: [], steers: [], plan: [], error: null, lastEventSeq: 0 } }, activeRunByConversationId: { ...current.activeRunByConversationId, [conversation.id]: requestId } }));
+      setError(conversation.id, null);
       const target = ensureSocket();
       const { model, permission, workspace } = state.options;
       const subagent = useSubagentPreferences.getState().values;
       const contractFields = taskCard ?? undefined;
       const nonGitPolicy = useWorkspacePreferences.getState().nonGitPolicy;
       const categoryRules = useWorkspacePreferences.getState().categoryRules;
-    const payload = JSON.stringify({ type: 'chat', request_id: requestId, messages: sendableHistory(conversation, [message]), compacted_summary: conversation.compactedSummary, model, permission, workspace, subagent, conversation_id: conversation.id, non_git_policy: nonGitPolicy, category_rules: categoryRules, ...(contractFields ? { ...contractFields } : {}), ...(sharedUrls.length > 0 ? { shared_urls: sharedUrls } : {}) });
+      const payload = JSON.stringify({ type: 'chat', request_id: requestId, messages: sendableHistory(conversation, [message]), compacted_summary: conversation.compactedSummary, model, permission, workspace, subagent, conversation_id: conversation.id, non_git_policy: nonGitPolicy, category_rules: categoryRules, ...(contractFields ? { ...contractFields } : {}), ...(sharedUrls.length > 0 ? { shared_urls: sharedUrls } : {}) });
       if (target.readyState === WebSocket.OPEN) target.send(payload);
       else target.addEventListener('open', () => target.send(payload), { once: true });
     },
     retry: () => {
-      const failed = lastFailedSend;
-      if (!failed || get().pending) return;
-      lastFailedSend = null;
+      const failed = failedSends.get(get().activeId);
+      if (!failed || currentRunning()) return;
+      const conversation = get().conversations.find((conv) => conv.id === get().activeId);
+      if (conversation?.messages.at(-1)?.role === 'user') updateConversation(conversation.id, (conv) => ({ ...conv, messages: conv.messages.slice(0, -1) }));
       get().send(failed.text, failed.images, failed.sharedUrls, failed.taskCard);
     },
-    cancel: () => {
-      const request = activeRequest;
-      if (!request) {
-        if (get().pending) set({ pending: false, streamingSegments: [], steers: [], error: null });
-        return;
-      }
+    cancel: (requestId) => {
+      const request = requests.get(requestId);
+      if (!request || !get().runsByRequestId[requestId]?.pending || get().runsByRequestId[requestId]?.status === 'cancelling') return;
+      request.cancelRequested = true;
+      writeActiveRequests(requests.values());
+      updateRun(requestId, { status: 'cancelling' });
       const target = ensureSocket();
       const payload = JSON.stringify({ type: 'chat_cancel', request_id: request.requestId });
       if (target.readyState === WebSocket.OPEN) target.send(payload);
       else target.addEventListener('open', () => target.send(payload), { once: true });
-      const finished = finishStream({});
-      const hasContent = finished.content.trim().length > 0 || (finished.steps?.length ?? 0) > 0;
-      activeRequest = null;
-      writeActiveRequest(null);
-      if (hasContent) {
-        updateConversation(request.conversationId, (conv) => ({ ...conv, messages: [...conv.messages, finished], updatedAt: Date.now() }));
-      }
-      set({ pending: false, streamingSegments: [], steers: [], error: null });
     },
-    steer: (text) => {
+    steer: (requestId, text) => {
       const trimmed = text.trim();
-      const request = activeRequest;
-      if (!trimmed || !request || !get().pending) return;
+      const request = requests.get(requestId);
+      if (!trimmed || !request || !get().runsByRequestId[requestId]?.pending || get().runsByRequestId[requestId]?.status === 'cancelling') return;
       const steerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      set((state) => ({ steers: [...state.steers, { id: steerId, text: trimmed, status: 'queued' }] }));
+      updateRun(requestId, (state) => ({ steers: [...state.steers, { id: steerId, text: trimmed, status: 'queued' }] }));
       const target = ensureSocket();
       const payload = JSON.stringify({ type: 'chat_steer', request_id: request.requestId, steer_id: steerId, text: trimmed });
       if (target.readyState === WebSocket.OPEN) target.send(payload);
       else target.addEventListener('open', () => target.send(payload), { once: true });
     },
-    steerPlan: (steps) => {
-      const request = activeRequest;
-      if (!request || !get().pending || steps.length === 0) return;
+    steerPlan: (requestId, steps) => {
+      const request = requests.get(requestId);
+      if (!request || !get().runsByRequestId[requestId]?.pending || get().runsByRequestId[requestId]?.status === 'cancelling' || steps.length === 0) return;
       const steerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const text = '用户修改了计划';
-      set((state) => ({ steers: [...state.steers, { id: steerId, text, status: 'queued' }] }));
+      updateRun(requestId, (state) => ({ steers: [...state.steers, { id: steerId, text, status: 'queued' }] }));
       const target = ensureSocket();
       const payload = JSON.stringify({ type: 'chat_steer', request_id: request.requestId, steer_id: steerId, text, plan: steps });
       if (target.readyState === WebSocket.OPEN) target.send(payload);
@@ -1312,7 +1373,7 @@ function TraceTimeline({ events }: { events: TraceEvent[] }): ReactElement {
 
 /** Owns the streaming subscription so token updates re-render only this bubble, not the whole chat panel. */
 const StreamingBubble = memo(function StreamingBubble(): ReactElement {
-  const segments = useChatStore((state) => state.streamingSegments);
+  const segments = useChatStore((state) => viewedRun(state)?.streamingSegments ?? EMPTY_SEGMENTS);
   const autoScroll = usePreferences((state) => state.values.autoScroll);
   const anchor = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -1333,10 +1394,31 @@ const StreamingBubble = memo(function StreamingBubble(): ReactElement {
   </div>;
 });
 
+function useConversationInput<T>(conversationId: string, initial: T): [T, (change: SetStateAction<T>) => void] {
+  const [values, setValues] = useState<Record<string, T>>({});
+  return [values[conversationId] ?? initial, (change) => setValues((current) => ({
+    ...current,
+    [conversationId]: typeof change === 'function' ? (change as (value: T) => T)(current[conversationId] ?? initial) : change,
+  }))];
+}
+
 function ChatPanel(): ReactElement {
-  const { conversations, activeId, pending, error, compacting, contextUsage, requestContextUsage, compactConversation, browserPageToShare, takeBrowserPageShare, options, setOption, newConversation, selectConversation, renameConversation, deleteConversation, deleteConversations, togglePin, rewindConversation, forkConversation, editAndResend, send, retry, cancel, steer, steerPlan, steers, plan, streamingSegments } = useChatStore(useShallow((state) => ({ conversations: state.conversations, activeId: state.activeId, pending: state.pending, error: state.error, compacting: state.compacting, contextUsage: state.contextUsage, requestContextUsage: state.requestContextUsage, compactConversation: state.compactConversation, browserPageToShare: state.browserPageToShare, takeBrowserPageShare: state.takeBrowserPageShare, options: state.options, setOption: state.setOption, newConversation: state.newConversation, selectConversation: state.selectConversation, renameConversation: state.renameConversation, deleteConversation: state.deleteConversation, deleteConversations: state.deleteConversations, togglePin: state.togglePin, rewindConversation: state.rewindConversation, forkConversation: state.forkConversation, editAndResend: state.editAndResend, send: state.send, retry: state.retry, cancel: state.cancel, steer: state.steer, steerPlan: state.steerPlan, steers: state.steers, plan: state.plan, streamingSegments: state.streamingSegments })));
-  const [draft, setDraft] = useState('');
-  const [sharedPageUrls, setSharedPageUrls] = useState<string[]>([]);
+  const runs = useChatStore((state) => state.runsByRequestId);
+  const runLabel = (conversationId: string): string => {
+    const latest = Object.values(runs).filter((item) => item.conversationId === conversationId).at(-1);
+    if (!latest) return '';
+    return ` · ${{ running: '运行中', waiting_approval: '待审批', cancelling: '取消中', completed: '已完成', failed: '失败', cancelled: '已取消' }[latest.status]}`;
+  };
+  const { conversations, activeId, run, activeRuns, compacting, sideError, contextUsage, requestContextUsage, compactConversation, browserPageToShare, takeBrowserPageShare, options, setOption, newConversation, selectConversation, renameConversation, deleteConversation, deleteConversations, togglePin, rewindConversation, forkConversation, editAndResend, send, retry, cancel, steer, steerPlan } = useChatStore(useShallow((state) => ({ conversations: state.conversations, activeId: state.activeId, run: viewedRun(state), activeRuns: state.activeRunByConversationId, compacting: state.compactingByConversationId[state.activeId] ?? false, sideError: state.errorsByConversationId[state.activeId], contextUsage: state.contextUsage, requestContextUsage: state.requestContextUsage, compactConversation: state.compactConversation, browserPageToShare: state.browserPageToShare, takeBrowserPageShare: state.takeBrowserPageShare, options: state.options, setOption: state.setOption, newConversation: state.newConversation, selectConversation: state.selectConversation, renameConversation: state.renameConversation, deleteConversation: state.deleteConversation, deleteConversations: state.deleteConversations, togglePin: state.togglePin, rewindConversation: state.rewindConversation, forkConversation: state.forkConversation, editAndResend: state.editAndResend, send: state.send, retry: state.retry, cancel: state.cancel, steer: state.steer, steerPlan: state.steerPlan })));
+  const pending = run?.pending ?? false;
+  const error = sideError ?? run?.error;
+  const steers = run?.steers ?? EMPTY_STEERS;
+  const plan = run?.plan ?? EMPTY_PLAN;
+  const streamingSegments = run?.streamingSegments ?? EMPTY_SEGMENTS;
+  const backgroundConversation = conversations.find((conv) => conv.id !== activeId && activeRuns[conv.id]);
+  const sendBlocked = compacting;
+  const [draft, setDraft] = useConversationInput(activeId, '');
+  const [sharedPageUrls, setSharedPageUrls] = useConversationInput<string[]>(activeId, []);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [sessionInfoOpen, setSessionInfoOpen] = useState(false);
   const [runBoardCollapsed, setRunBoardCollapsed] = useState<boolean>(() => localStorage.getItem('hiero-run-board-collapsed') === '1');
@@ -1473,8 +1555,8 @@ function ChatPanel(): ReactElement {
     void target.offsetWidth;
     target.classList.add('chat-message-flash');
   };
-  const [images, setImages] = useState<string[]>([]);
-  const [imageError, setImageError] = useState<string | null>(null);
+  const [images, setImages] = useConversationInput<string[]>(activeId, []);
+  const [imageError, setImageError] = useConversationInput<string | null>(activeId, null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const addImageFiles = (files: File[]) => {
     const imageFiles = files.filter((file) => file.type.startsWith('image/'));
@@ -1492,8 +1574,8 @@ function ChatPanel(): ReactElement {
       addImageFiles(files);
     }
   };
-  const [fileRefs, setFileRefs] = useState<DroppedFileRef[]>([]);
-  const [previewRef, setPreviewRef] = useState<DroppedFileRef | null>(null);
+  const [fileRefs, setFileRefs] = useConversationInput<DroppedFileRef[]>(activeId, []);
+  const [previewRef, setPreviewRef] = useConversationInput<DroppedFileRef | null>(activeId, null);
   const addFileRefs = (files: File[]) => {
     const refs = files.map((file): DroppedFileRef => {
       const kind = classifyFile(file);
@@ -1517,10 +1599,12 @@ function ChatPanel(): ReactElement {
     addFileRefs(otherFiles);
   };
   const submit = async () => {
+    if (sendBlocked || run?.status === 'cancelling') return;
+    const submittedConversationId = activeId;
     if (pending) {
       // While a run is in progress, a plain-text draft becomes a supplement instead of a new turn.
       if (!draft.trim() || images.length > 0 || fileRefs.length > 0 || sharedPageUrls.length > 0) return;
-      steer(draft);
+      if (run) steer(run.requestId, draft);
       setDraft('');
       return;
     }
@@ -1536,6 +1620,10 @@ function ChatPanel(): ReactElement {
       return `[附件: ${ref.name}]\n\`\`\`\n${content}\n\`\`\``;
     }));
     const text = [draft, ...refBlocks].filter((part) => part.trim()).join('\n\n');
+    if (useChatStore.getState().activeId !== submittedConversationId || useChatStore.getState().activeRunByConversationId[submittedConversationId]) {
+      setImageError('发送准备期间会话或运行状态已变化，内容未发送，请检查后重试。');
+      return;
+    }
     send(text, images, sharedPageUrls);
     setSharedPageUrls([]);
     setDraft('');
@@ -1570,6 +1658,7 @@ function ChatPanel(): ReactElement {
     setConfirmDeleteId(id);
   };
   const confirmRemove = (id: string, removeWorktree: boolean) => {
+    if (useChatStore.getState().activeRunByConversationId[id]) return;
     setConfirmDeleteId(null);
     if (removeWorktree) void removeConversationWorktreeRequest(id);
     deleteConversation(id);
@@ -1617,7 +1706,7 @@ function ChatPanel(): ReactElement {
         {selectMode
           ? <div className="chat-select-header"><strong>选择对话</strong><button type="button" className="chat-icon-button" aria-label="退出多选" title="退出多选" onClick={exitSelectMode}>✕</button></div>
           : <div className="chat-sidebar-top">
-            <button className="primary-button" type="button" onClick={newConversation} disabled={pending}>+ 新对话</button>
+            <button className="primary-button" type="button" onClick={newConversation}>+ 新对话</button>
             <button className="chat-icon-button" type="button" aria-label="多选" title="多选" onClick={() => setSelectMode(true)}><SelectIcon /></button>
           </div>}
         <ul className="chat-history">
@@ -1630,13 +1719,13 @@ function ChatPanel(): ReactElement {
               <li className={[pinned ? 'chat-history-row pinned' : 'chat-history-row', selectMode && selectedIds.has(conv.id) ? 'selected' : ''].join(' ').trim()} onContextMenu={(event) => { if (!selectMode) openMenu(event, conv.id); }}>
                 {selectMode
                   ? <label className="chat-history-select">
-                    <input type="checkbox" checked={selectedIds.has(conv.id)} disabled={pending && conv.id === active?.id} onChange={() => toggleSelected(conv.id)} />
+                    <input type="checkbox" checked={selectedIds.has(conv.id)} disabled={!!activeRuns[conv.id]} onChange={() => toggleSelected(conv.id)} />
                     <span className="chat-history-item-text" title={conv.title}>{conv.title}</span>
                   </label>
-                  : renameInput(conv.id) ?? <button type="button" className={conv.id === active?.id ? 'chat-history-item active' : 'chat-history-item'} title={conv.title} onClick={() => selectConversation(conv.id)}>{conv.title}</button>}
+                  : renameInput(conv.id) ?? <button type="button" className={conv.id === active?.id ? 'chat-history-item active' : 'chat-history-item'} title={conv.title} onClick={() => selectConversation(conv.id)}>{conv.title}{runLabel(conv.id)}</button>}
                 {!selectMode && editing?.id !== conv.id && <div className="chat-history-actions">
-                  <button type="button" className="chat-icon-button" title="重命名" aria-label="重命名" onClick={() => rename(conv.id)} disabled={pending}><PencilIcon /></button>
-                  <button type="button" className="chat-icon-button" title="删除" aria-label="删除" onClick={() => remove(conv.id)} disabled={pending}><TrashIcon /></button>
+                  <button type="button" className="chat-icon-button" title="重命名" aria-label="重命名" onClick={() => rename(conv.id)}><PencilIcon /></button>
+                  <button type="button" className="chat-icon-button" title="删除" aria-label="删除" onClick={() => remove(conv.id)} disabled={!!activeRuns[conv.id]}><TrashIcon /></button>
                 </div>}
               </li>
             </Fragment>;
@@ -1644,7 +1733,7 @@ function ChatPanel(): ReactElement {
         </ul>
         {selectMode && <div className="chat-batch-bar">
           <button type="button" className="chat-batch-action" disabled={selectedIds.size === 0} onClick={() => selectedIds.forEach((id) => togglePin(id))}><PinIcon /><span>置顶</span></button>
-          <button type="button" className="chat-batch-action chat-delete-danger" disabled={selectedIds.size === 0 || pending} onClick={() => setConfirmBatch(true)}><TrashIcon /><span>删除</span></button>
+          <button type="button" className="chat-batch-action chat-delete-danger" disabled={selectedIds.size === 0 || [...selectedIds].some((id) => !!activeRuns[id])} onClick={() => setConfirmBatch(true)}><TrashIcon /><span>删除</span></button>
         </div>}
         {confirmBatch && <div className="chat-delete-confirm" role="alertdialog" aria-labelledby="chat-batch-title">
           <div className="chat-delete-confirm-text">
@@ -1678,8 +1767,8 @@ function ChatPanel(): ReactElement {
         {deleteConfirm}
         {menu && <div className="chat-context-menu" ref={menuElementRef} style={{ left: menu.x, top: menu.y }}>
           <button type="button" onClick={() => { setMenu(null); togglePin(menu.id); }}>{conversations.find((conv) => conv.id === menu.id)?.pinnedAt !== undefined ? '取消置顶' : '置顶'}</button>
-          <button type="button" disabled={pending} onClick={() => { setMenu(null); rename(menu.id); }}>重命名</button>
-          <button type="button" disabled={pending} onClick={() => { setMenu(null); remove(menu.id); }}>删除</button>
+          <button type="button" onClick={() => { setMenu(null); rename(menu.id); }}>重命名</button>
+          <button type="button" disabled={!!activeRuns[menu.id]} onClick={() => { setMenu(null); remove(menu.id); }}>删除</button>
         </div>}
         {jumpOpen && <div className="chat-jump-panel" role="listbox" aria-label="消息跳转">
           {messages.map((message, index) => message.role === 'user' ? <button type="button" role="option" aria-selected={false} key={index} className="chat-jump-item" onClick={() => jumpToMessage(index)}>
@@ -1705,10 +1794,12 @@ function ChatPanel(): ReactElement {
             : <ChatMessageView key={index} anchorIndex={index} role={message.role} content={message.content} images={message.images} files={message.files} steps={message.steps} segments={message.segments} usage={message.usage} model={message.model} status={message.status} trace={message.trace} completedAt={message.completedAt} onRewind={message.role === 'user' ? () => rewindConversation(index) : undefined} onFork={message.role === 'user' ? () => forkConversation(index) : undefined} onEditResend={message.role === 'user' ? (text) => editAndResend(index, text) : undefined} rewindDisabled={pending} />)}
           {pending && <StreamingBubble />}
         </div>
+        {scrolledUp && <button type="button" className="chat-scroll-bottom" onClick={scrollToBottom} title="回到底部" aria-label="回到底部">↓</button>}
         </div>
-        {scrolledUp && <button type="button" className="chat-scroll-bottom" onClick={scrollToBottom}>回到底部 ↓</button>}
         {error && <div className="chat-error" role="alert"><span>{error}</span><span className="chat-failure-actions"><button type="button" onClick={retry}>重试</button><button type="button" onClick={() => { setDraft((current) => current ? `${current}\n\n请换一种方案继续处理，先只给出计划并说明风险，不要重复刚才失败的操作。` : '请换一种方案继续处理，先只给出计划并说明风险，不要重复刚才失败的操作。'); composerRef.current?.focus(); }}>换方案</button><button type="button" onClick={() => { setOption('permission', 'strict'); setDraft((current) => current ? `${current}\n\n请在每次文件写入前等待我的审批，并先说明修改方案。` : '请在每次文件写入前等待我的审批，并先说明修改方案。'); composerRef.current?.focus(); }}>转人工审批</button></span></div>}
         {folderError && <p className="chat-error">{folderError}</p>}
+        {backgroundConversation && <p role="status">会话「{backgroundConversation.title}」正在后台运行；当前会话可独立启动任务。</p>}
+        {run?.status === 'cancelling' && <p role="status">正在停止，等待后端确认…</p>}
         {sessionInfoOpen && active && <SessionInfoPanel
           usage={contextUsage[active.id]}
           compacting={compacting}
@@ -1732,7 +1823,7 @@ function ChatPanel(): ReactElement {
               <header className="chat-run-board-head"><span>任务</span></header>
               <p className="chat-run-goal">{lastUser?.content ?? '（无）'}</p>
             </div>}
-            {!runBoardCollapsed && plan.length > 0 && <PlanEditor plan={plan} pending={pending} onSave={steerPlan} />}
+            {!runBoardCollapsed && plan.length > 0 && <PlanEditor key={run?.requestId} plan={plan} pending={pending && run?.status !== 'cancelling'} onSave={(steps) => { if (run) steerPlan(run.requestId, steps); }} />}
             {!runBoardCollapsed && pending && <div className="chat-run-region">
               <header className="chat-run-board-head"><span>执行</span><span className="chat-run-board-progress">{runningTools.length} 次工具</span></header>
               <ul className="chat-run-exec">
@@ -1792,10 +1883,10 @@ function ChatPanel(): ReactElement {
                 setSessionInfoOpen((open) => !open);
               }} />
               {pending
-                ? <button className="chat-send-round chat-stop-round" type="button" onClick={cancel} title="停止生成" aria-label="停止生成">
+                ? <button className="chat-send-round chat-stop-round" type="button" onClick={() => { if (run) cancel(run.requestId); }} disabled={run?.status === 'cancelling'} title="停止生成" aria-label="停止生成">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>
                   </button>
-                : <button className="chat-send-round" type="button" onClick={submit} disabled={!draft.trim() && images.length === 0 && fileRefs.length === 0 && sharedPageUrls.length === 0} title={!draft.trim() && images.length === 0 && fileRefs.length === 0 && sharedPageUrls.length === 0 ? '请先输入内容或添加图片' : '发送'} aria-label="发送">
+                : <button className="chat-send-round" type="button" onClick={submit} disabled={sendBlocked || (!draft.trim() && images.length === 0 && fileRefs.length === 0 && sharedPageUrls.length === 0)} title={sendBlocked ? '请等待运行或压缩结束' : !draft.trim() && images.length === 0 && fileRefs.length === 0 && sharedPageUrls.length === 0 ? '请先输入内容或添加图片' : '发送'} aria-label="发送">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
                   </button>}
             </div>
@@ -2044,16 +2135,29 @@ function AskUserModal(): ReactElement | null {
 
   useEffect(() => {
     let active = true;
-    const socket = new WebSocket(RUNTIME_WS_URL);
-    socketRef.current = socket;
-    socket.onmessage = (event) => {
-      let message: RuntimeMessage;
-      try { message = JSON.parse(String(event.data)) as RuntimeMessage; } catch { return; }
-      if (!active || message.type !== 'ASK_USER_REQUIRED' || !message.payload) return;
-      const payload = message.payload as unknown as AskUserRequest;
-      setQueue((current) => [...current, payload]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const connect = () => {
+      if (!active) return;
+      const socket = new WebSocket(RUNTIME_WS_URL);
+      socketRef.current = socket;
+      socket.onopen = () => socket.send(JSON.stringify({ type: 'ask_user_pending' }));
+      socket.onmessage = (event) => {
+        let message: RuntimeMessage;
+        try { message = JSON.parse(String(event.data)) as RuntimeMessage; } catch { return; }
+        if (!active || !message.payload) return;
+        if (message.type === 'ASK_USER_PENDING' && Array.isArray(message.payload.requests)) {
+          setQueue(message.payload.requests as AskUserRequest[]);
+        } else if (message.type === 'ASK_USER_SETTLED') {
+          setQueue((current) => current.filter((item) => item.ask_id !== message.payload?.ask_id));
+        } else if (message.type === 'ASK_USER_REQUIRED') {
+          const payload = message.payload as unknown as AskUserRequest;
+          setQueue((current) => current.some((item) => item.ask_id === payload.ask_id) ? current : [...current, payload]);
+        }
+      };
+      socket.onclose = () => { if (active) timer = setTimeout(connect, RECONNECT_RETRY_MS); };
     };
-    return () => { active = false; socketRef.current = null; socket.close(); };
+    connect();
+    return () => { active = false; clearTimeout(timer); socketRef.current?.close(); socketRef.current = null; };
   }, []);
 
   const current = queue[0];
@@ -2062,8 +2166,8 @@ function AskUserModal(): ReactElement | null {
     const socket = socketRef.current;
     if (socket && socket.readyState === WebSocket.OPEN && askId) {
       socket.send(JSON.stringify({ type: 'ask_user_response', payload: { ask_id: askId, ...answer } }));
+      setQueue((rest) => rest.filter((item) => item.ask_id !== askId));
     }
-    setQueue((rest) => rest.slice(1));
   }, [askId]);
   if (!current) return null;
 
@@ -2110,16 +2214,29 @@ function ApprovalModal(): ReactElement | null {
 
   useEffect(() => {
     let active = true;
-    const socket = new WebSocket(RUNTIME_WS_URL);
-    socketRef.current = socket;
-    socket.onmessage = (event) => {
-      let message: RuntimeMessage;
-      try { message = JSON.parse(String(event.data)) as RuntimeMessage; } catch { return; }
-      if (!active || message.type !== 'APPROVAL_REQUIRED' || !message.payload) return;
-      const payload = message.payload as unknown as ApprovalRequest;
-      setQueue((current) => [...current, payload]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const connect = () => {
+      if (!active) return;
+      const socket = new WebSocket(RUNTIME_WS_URL);
+      socketRef.current = socket;
+      socket.onopen = () => socket.send(JSON.stringify({ type: 'approval_pending' }));
+      socket.onmessage = (event) => {
+        let message: RuntimeMessage;
+        try { message = JSON.parse(String(event.data)) as RuntimeMessage; } catch { return; }
+        if (!active || !message.payload) return;
+        if (message.type === 'APPROVAL_PENDING' && Array.isArray(message.payload.requests)) {
+          setQueue(message.payload.requests as ApprovalRequest[]);
+        } else if (message.type === 'APPROVAL_SETTLED') {
+          setQueue((current) => current.filter((item) => item.approval_id !== message.payload?.approval_id));
+        } else if (message.type === 'APPROVAL_REQUIRED') {
+          const payload = message.payload as unknown as ApprovalRequest;
+          setQueue((current) => current.some((item) => item.approval_id === payload.approval_id) ? current : [...current, payload]);
+        }
+      };
+      socket.onclose = () => { if (active) timer = setTimeout(connect, RECONNECT_RETRY_MS); };
     };
-    return () => { active = false; socketRef.current = null; socket.close(); };
+    connect();
+    return () => { active = false; clearTimeout(timer); socketRef.current?.close(); socketRef.current = null; };
   }, []);
 
   const current = queue[0];
@@ -2128,8 +2245,8 @@ function ApprovalModal(): ReactElement | null {
     const socket = socketRef.current;
     if (socket && socket.readyState === WebSocket.OPEN && approvalId) {
       socket.send(JSON.stringify({ type: 'approval_response', payload: { approval_id: approvalId, approved, ...(acceptedHunks ? { accepted_hunks: acceptedHunks } : {}) } }));
+      setQueue((rest) => rest.filter((item) => item.approval_id !== approvalId));
     }
-    setQueue((rest) => rest.slice(1));
   }, [approvalId]);
   // Answers every queued request in one go. Each one still gets its own approval_response, so the backend protocol is unchanged.
   const respondAll = useCallback((approved: boolean) => {
@@ -2139,7 +2256,7 @@ function ApprovalModal(): ReactElement | null {
         socket.send(JSON.stringify({ type: 'approval_response', payload: { approval_id: request.approval_id, approved } }));
       }
     }
-    setQueue([]);
+    if (socket?.readyState === WebSocket.OPEN) setQueue([]);
   }, [queue]);
   if (!current) return null;
 
@@ -2159,6 +2276,8 @@ type RollbackPayload = { ok: boolean; restored?: string[]; skipped?: string[]; w
 
 /** Sends write_rollback and reports restored files, plus RBK-006 when human edits were kept. */
 function RollbackButton(): ReactElement {
+  const requestId = useChatStore((state) => Object.values(state.runsByRequestId).filter((run) => run.conversationId === state.activeId).at(-1)?.requestId
+    ?? state.conversations.find((conversation) => conversation.id === state.activeId)?.messages.filter((message) => message.requestId).at(-1)?.requestId);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<string | null>(null);
 
@@ -2167,7 +2286,7 @@ function RollbackButton(): ReactElement {
     setResult(null);
     const socket = new WebSocket(RUNTIME_WS_URL);
     const finish = (text: string) => { setResult(text); setBusy(false); socket.close(); };
-    socket.onopen = () => socket.send(JSON.stringify({ type: 'write_rollback' }));
+    socket.onopen = () => socket.send(JSON.stringify({ type: 'write_rollback', request_id: requestId }));
     socket.onerror = () => finish('回退失败：无法连接后端。');
     socket.onmessage = (event) => {
       let message: RuntimeMessage;
@@ -2201,7 +2320,7 @@ function UsagePanelHost(): ReactElement {
 function TaskListHost({ onOpen }: { onOpen: (id: string) => void }): ReactElement {
   const conversations = useChatStore((state) => state.conversations);
   const activeId = useChatStore((state) => state.activeId);
-  const pending = useChatStore((state) => state.pending);
+  const pending = useChatStore((state) => viewedRun(state)?.pending ?? false);
   return <TaskList conversations={conversations} activeId={activeId} pending={pending} onOpen={onOpen} />;
 }
 
@@ -2286,8 +2405,6 @@ function CommandBar({ onRun }: { onRun: (kind: PanelKind) => void }): ReactEleme
   };
   return <form className="command-bar" onSubmit={(event) => { event.preventDefault(); submit(); }}><span className="command-prompt">&gt;</span><input value={value} onChange={(event) => setValue(event.target.value)} placeholder="输入命令：DBG / SET / FILES" aria-label="命令输入" /></form>;
 }
-
-// 任务列表布局：只读取已有的会话状态分组。全局只有一个 pending 标记，因此“运行中”仅对当前会话准确。
 
 function App(): ReactElement {
   const screens = useWorkspaceStore((state) => state.screens);

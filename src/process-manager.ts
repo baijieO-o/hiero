@@ -12,6 +12,8 @@ export interface ManagedProcessInfo {
   command: string;
   cwd: string;
   origin: ProcessOrigin;
+  requestId?: string;
+  conversationId?: string;
   status: ProcessStatus;
   exitCode: number | null;
   startedAt: string;
@@ -65,11 +67,11 @@ export class ProcessManager {
     if (this.entries.size > 0) this.persist();
   }
 
-  start(command: string, cwd: string, origin: ProcessOrigin): ManagedProcessInfo {
+  start(command: string, cwd: string, origin: ProcessOrigin, owner?: { requestId: string; conversationId?: string | undefined }): ManagedProcessInfo {
     const shell = process.platform === 'win32' ? { file: 'powershell.exe', args: ['-NoProfile', '-Command', command] } : { file: '/bin/sh', args: ['-c', command] };
     const child = spawn(shell.file, shell.args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const id = randomUUID();
-    const info: ManagedProcessInfo = { id, command, cwd, origin, status: 'running', exitCode: null, startedAt: new Date().toISOString(), errorLines: 0 };
+    const info: ManagedProcessInfo = { id, command, cwd, origin, status: 'running', exitCode: null, startedAt: new Date().toISOString(), errorLines: 0, ...(owner ? { requestId: owner.requestId, ...(owner.conversationId ? { conversationId: owner.conversationId } : {}) } : {}) };
     const entry: Entry = { info, child, lines: [], partial: { stdout: '', stderr: '' } };
     this.entries.set(id, entry);
     child.stdout?.on('data', (chunk: Buffer) => this.consume(entry, 'stdout', chunk));

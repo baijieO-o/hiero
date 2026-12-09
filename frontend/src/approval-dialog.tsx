@@ -6,6 +6,10 @@ export interface ApprovalDialogRequest {
   tool_name: string;
   summary: string;
   input: unknown;
+  request_id?: string;
+  conversation_id?: string;
+  workspace?: string;
+  deadline?: number;
 }
 
 /** The backend auto-denies after this long (ApprovalBroker default). The countdown mirrors it. */
@@ -34,7 +38,7 @@ interface ApprovalDialogProps {
 
 /** Asks the user to approve one irreversible or external action. Declining is the default focus. */
 export function ApprovalDialog({ request, onRespond, now = Date.now, pendingCount = 1, onRespondAll, queueRisk }: ApprovalDialogProps): ReactElement {
-  const [deadline] = useState(() => now() + APPROVAL_TIMEOUT_MS);
+  const [deadline] = useState(() => request.deadline ?? now() + APPROVAL_TIMEOUT_MS);
   const [remaining, setRemaining] = useState(() => secondsLeft(deadline, now()));
   const explanation = explainApproval(request.tool_name, request.input);
   const hunks = readHunks(request.input);
@@ -74,6 +78,8 @@ export function ApprovalDialog({ request, onRespond, now = Date.now, pendingCoun
         <p id="approval-effect" className="approval-effect">{explanation.effect}</p>
         <dl className="approval-facts">
           <dt>工具</dt><dd>{request.tool_name}</dd>
+          {request.conversation_id && <><dt>会话</dt><dd>{request.conversation_id}</dd></>}
+          {request.workspace && <><dt>工作区</dt><dd>{request.workspace}</dd></>}
           <dt>可撤销</dt><dd>{explanation.reversible ? '可以（部分）' : '否'}</dd>
         </dl>
         {hunks.length > 0 && (

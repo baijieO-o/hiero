@@ -5,6 +5,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HieroRuntime } from '../src/hiero-runtime.js';
+import { RunResourceLeases } from '../src/tool-gateway.js';
 
 /** Offline stand-in for the model: answers each request with the next scripted reply, or hangs when told to. */
 type Script = { kind: 'text'; content: string } | { kind: 'hang' };
@@ -75,4 +76,26 @@ test('scheduled run whose model call hangs is cut off by the wall-clock limit an
   assert.equal(result.status, 'failed');
   assert.match(result.summary ?? '', /墙钟上限/);
   assert.ok(Date.now() - started < 5_000, 'the run should end near the limit, not wait for the hung call');
+});
+
+test('a scheduled timeout while waiting for a resource cannot abandon another workflow', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hiero-queued-schedule-'));
+  const runtime = new HieroRuntime(0, join(root, 'state.db'), join(root, 'schedules.json'), join(root, 'processes.json'));
+  const internal = runtime as unknown as { resourceLeases: RunResourceLeases; currentTaskId: string | undefined };
+  await internal.resourceLeases.acquire('browser-and-external-tools', 'other-owner', new AbortController().signal);
+  internal.currentTaskId = 'other-workflow';
+  runtime.scheduledWallClockMs = 30;
+  try {
+    const result = await runtime.runScheduledTask('must never start', []);
+    assert.equal(result?.status, 'failed');
+    assert.notEqual(result?.task_id, 'other-workflow');
+    assert.equal(internal.currentTaskId, 'other-workflow');
+    internal.resourceLeases.release('other-owner');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(internal.currentTaskId, 'other-workflow', 'cancelled queue entry must not start after release');
+  } finally {
+    internal.resourceLeases.release('other-owner');
+    internal.currentTaskId = undefined;
+    await runtime.close();
+  }
 });

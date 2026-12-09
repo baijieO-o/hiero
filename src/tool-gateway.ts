@@ -40,13 +40,40 @@ export interface ReviewPlan<TExecutable> {
 }
 
 /** Asks a human to approve an irreversible tool call. `accepted_hunks` limits a reviewed change to chosen hunks. */
-export type ApprovalHook = (toolName: string, input: unknown) => Promise<{ approved: boolean; accepted_hunks?: number[] | undefined; timed_out?: boolean | undefined }>;
+export type ApprovalHook = (toolName: string, input: unknown) => Promise<{ approved: boolean; accepted_hunks?: number[] | undefined; timed_out?: boolean | undefined; cancelled?: boolean | undefined }>;
+
+/** A lease lasts for the whole run, so dependent browser/MCP calls cannot be interleaved by another run. */
+export class RunResourceLeases {
+  private readonly owners = new Map<string, string>();
+  private readonly changed = new Set<() => void>();
+
+  public async acquire(resource: string, requestId: string, signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      const owner = this.owners.get(resource);
+      if (!owner || owner === requestId) { this.owners.set(resource, requestId); return; }
+      await new Promise<void>((resolve) => {
+        const wake = () => { this.changed.delete(wake); signal.removeEventListener('abort', wake); resolve(); };
+        this.changed.add(wake);
+        signal.addEventListener('abort', wake, { once: true });
+      });
+    }
+    throw new Error('Run cancelled while waiting for a shared resource.');
+  }
+
+  public release(requestId: string): void {
+    for (const [resource, owner] of this.owners) if (owner === requestId) this.owners.delete(resource);
+    for (const wake of [...this.changed]) wake();
+  }
+}
 
 export class ToolGateway {
   private readonly tools = new Map<string, RegisteredTool<unknown, unknown, unknown>>();
   private approver: ApprovalHook | undefined;
   private breakpoints: ReadonlySet<string> = new Set();
   private categoryRules: CategoryRules = DEFAULT_CATEGORY_RULES;
+  private beforeExecute: ((name: string) => Promise<void>) | undefined;
+
+  public setBeforeExecute(hook: (name: string) => Promise<void>): void { this.beforeExecute = hook; }
 
   public setApprover(approver: ApprovalHook | undefined): void {
     this.approver = approver;
@@ -111,6 +138,9 @@ export class ToolGateway {
       throw error('GOV-001', 'blocker', `Tool '${toolName}' requires approval${this.breakpoints.has(toolName) ? ' (breakpoint)' : ' for irreversible effects'}.`, 'Obtain human approval or use an allowed permission mode.');
     }
 
+    await this.beforeExecute?.(toolName);
+    if (isCancelled?.()) throw error('GOV-005', 'blocker', `Tool '${toolName}' was cancelled before it started.`, 'The run was cancelled; no change was made.');
+
     // Tools with a review always run it, so the executable input is built the same way in every mode.
     let executable: unknown = parsed.data;
     if (tool.review) {
@@ -118,6 +148,7 @@ export class ToolGateway {
       let accepted = new Set(plan.hunkIds);
       if (requiresApproval && approver) {
         const decision = await approver(toolName, { ...parsed.data, review: plan.preview, hunk_ids: plan.hunkIds });
+        if (decision.cancelled || isCancelled?.()) throw error('GOV-005', 'blocker', `Tool '${toolName}' was cancelled before it started.`, 'The run was cancelled; no change was made.');
         if (!decision.approved) throw deniedError(toolName, decision.timed_out === true);
         accepted = new Set(decision.accepted_hunks ?? plan.hunkIds);
       }
@@ -128,6 +159,7 @@ export class ToolGateway {
       executable = next;
     } else if (requiresApproval && approver) {
       const decision = await approver(toolName, parsed.data);
+      if (decision.cancelled || isCancelled?.()) throw error('GOV-005', 'blocker', `Tool '${toolName}' was cancelled before it started.`, 'The run was cancelled; no change was made.');
       if (!decision.approved) throw deniedError(toolName, decision.timed_out === true);
     }
 

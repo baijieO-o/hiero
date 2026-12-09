@@ -605,7 +605,7 @@ button, textarea, select { font: inherit; }
 .chat-segments { display: flex; flex-direction: column; gap: 6px; }
 .chat-segment-text { line-height: 1.6; word-break: break-word; }
 .chat-log-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.chat-scroll-bottom { align-self: center; flex: 0 0 auto; margin: 4px 0; padding: 4px 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: 12px; cursor: pointer; box-shadow: 0 6px 16px rgba(0,0,0,.35); animation: chat-block-enter .25s ease-out both; }
+.chat-scroll-bottom { position: absolute; right: 12px; bottom: 8px; z-index: 2; width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; padding: 0; border: 1px solid var(--border); border-radius: 50%; background: var(--surface-2); color: var(--text); font-size: 14px; line-height: 1; cursor: pointer; box-shadow: 0 4px 10px rgba(0,0,0,.35); animation: chat-block-enter .25s ease-out both; }
 .chat-scroll-bottom:hover { background: var(--surface-3); }
 /* Streaming cursor: a pseudo-element on the live tail, so token updates never touch the DOM. */
 .chat-streaming-text .chat-streaming-tail > :last-child::after { content: ''; display: inline-block; width: 6px; height: 1em; margin-left: 2px; vertical-align: text-bottom; background: var(--accent); border-radius: 2px; animation: chat-cursor-blink calc(1s / var(--anim-speed, 1)) steps(2, start) infinite; }
@@ -629,7 +629,7 @@ button, textarea, select { font: inherit; }
 /* Code block lines fade in one by one, and line numbers appear with them. */
 .chat-block-enter .code-line { animation: chat-line-enter .3s ease-out both; animation-delay: min(calc(var(--line-index, 0) * 25ms), 400ms); }
 .code-block .code-line { display: block; }
-.code-block .code-line::before { content: attr(data-line); display: inline-block; width: 3em; margin-right: 1em; text-align: right; color: var(--text-muted); opacity: .6; user-select: none; }
+.code-block .code-line::before { content: attr(data-line); display: inline-block; width: 3ch; margin-right: 14px; padding: 0 12px 0 14px; border-right: 1px solid var(--border); text-align: right; color: var(--text-muted); opacity: .5; user-select: none; }
 @keyframes chat-line-enter { from { opacity: 0; } to { opacity: 1; } }
 .code-block-lang { animation: chat-line-enter .4s ease-out both; }
 /* The copy button only appears once the block is finished, so a live tail never shows it. */
@@ -838,12 +838,37 @@ button, textarea, select { font: inherit; }
   border: 1px solid var(--danger, #e5484d);
 }
 
-.code-block { margin: 0 0 8px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--input-bg); }
-.code-block pre { margin: 0; border: none; border-radius: 0; }
-.code-block-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px; border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: 11px; }
-.code-block-lang { font-family: 'JetBrains Mono', Consolas, monospace; text-transform: lowercase; }
-.code-copy { border: 1px solid var(--border); border-radius: 4px; background: transparent; color: inherit; font-size: 11px; padding: 2px 8px; cursor: pointer; }
-.code-copy:hover { color: var(--text-strong); }
+.code-block { margin: 10px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--input-bg); }
+.code-block pre { margin: 0; padding: 12px 16px 12px 0; border: none; border-radius: 0; background: transparent; overflow-x: auto; font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12.5px; line-height: 1.65; }
+/* Grid ignores the newline text between line spans, which otherwise adds blank rows. */
+.code-block pre code { display: grid; min-width: max-content; }
+.code-block-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; padding: 0 6px 0 14px; border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--text-muted); font-size: 11px; }
+.code-block-lang { font-family: 'JetBrains Mono', Consolas, monospace; letter-spacing: .02em; text-transform: lowercase; }
+.code-block-actions { display: flex; align-items: center; gap: 2px; }
+.code-action { padding: 3px 8px; border: none; border-radius: 6px; background: transparent; color: var(--text-muted); font: inherit; font-size: 11px; cursor: pointer; }
+.code-action:hover { background: var(--surface-3); color: var(--text-strong); }
+.code-action:focus-visible, .code-block pre:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.code-block[data-collapsible][data-collapsed='true'] pre { max-height: calc(24 * 1.65em + 24px); overflow-y: hidden; -webkit-mask-image: linear-gradient(#000 calc(100% - 40px), transparent); mask-image: linear-gradient(#000 calc(100% - 40px), transparent); }
+.code-fullscreen { width: min(96vw, 1400px); height: min(92vh, 1000px); max-width: none; max-height: none; padding: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--input-bg); color: var(--text); }
+.code-fullscreen::backdrop { background: rgba(0, 0, 0, .55); }
+.code-fullscreen .code-block { display: flex; flex-direction: column; height: 100%; margin: 0; border: none; border-radius: 12px; }
+.code-fullscreen .code-block pre { flex: 1; overflow: auto; padding: 16px 20px 16px 0; font-size: 13.5px; }
+.code-fullscreen-close { color: var(--text-strong); }
+
+/* Token colors for highlight.js; reads the same theme variables as the rest of the UI. */
+.code-block { --hl-keyword: #c792ea; --hl-string: #a5d6a7; --hl-number: #f78c6c; --hl-comment: #6b7385; --hl-title: #82aaff; --hl-type: #ffcb6b; --hl-attr: #89ddff; --hl-meta: #c3e88d; --hl-literal: #f78c6c; --hl-variable: #f07178; }
+:root[data-theme='light'] .code-block { --hl-keyword: #8250df; --hl-string: #0a6b3a; --hl-number: #b35900; --hl-comment: #6e7781; --hl-title: #0550ae; --hl-type: #953800; --hl-attr: #0969da; --hl-meta: #116329; --hl-literal: #b35900; --hl-variable: #cf222e; }
+.code-block .hljs-keyword, .code-block .hljs-selector-tag, .code-block .hljs-built_in { color: var(--hl-keyword); }
+.code-block .hljs-string, .code-block .hljs-regexp, .code-block .hljs-template-string { color: var(--hl-string); }
+.code-block .hljs-number, .code-block .hljs-literal { color: var(--hl-number); }
+.code-block .hljs-comment, .code-block .hljs-quote { color: var(--hl-comment); font-style: italic; }
+.code-block .hljs-title, .code-block .hljs-title.function_, .code-block .hljs-section { color: var(--hl-title); }
+.code-block .hljs-type, .code-block .hljs-class .hljs-title, .code-block .hljs-title.class_ { color: var(--hl-type); }
+.code-block .hljs-attr, .code-block .hljs-attribute, .code-block .hljs-property { color: var(--hl-attr); }
+.code-block .hljs-meta, .code-block .hljs-symbol, .code-block .hljs-bullet { color: var(--hl-meta); }
+.code-block .hljs-variable, .code-block .hljs-name, .code-block .hljs-tag { color: var(--hl-variable); }
+.code-block .hljs-emphasis { font-style: italic; }
+.code-block .hljs-strong { font-weight: 600; }
 
 .settings-schedule-form { display: grid; gap: 8px; margin: 8px 0 14px; }
 .settings-schedule-form textarea { width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 4px; color: var(--text); background: var(--input-bg); font: inherit; font-size: 12px; box-sizing: border-box; }

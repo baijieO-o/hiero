@@ -12,6 +12,28 @@ async function workspace(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'hiero-snap-'));
 }
 
+test('run snapshots cannot clear or roll back another runs writes', async () => {
+  const root = await workspace();
+  try {
+    const store = new WriteSnapshotStore();
+    const a = store.forRun('A');
+    const b = store.forRun('B');
+    const path = join(root, 'shared.txt');
+    await writeFile(path, 'A');
+    a.recordWrite(path, 'original', 'A');
+    await writeFile(path, 'B');
+    b.recordWrite(path, 'A', 'B');
+    assert.equal(await a.revertFile(path), 'skipped');
+    assert.equal(await readFile(path, 'utf8'), 'B');
+    a.clear();
+    assert.equal(b.list().length, 1);
+    assert.equal(await b.revertFile(path), 'restored');
+    assert.equal(await readFile(path, 'utf8'), 'A');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('rollback restores overwritten files and removes newly created ones', async () => {
   const root = await workspace();
   try {

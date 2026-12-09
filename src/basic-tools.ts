@@ -216,7 +216,7 @@ function reviewFileWrite(target: string, current: string | null, proposed: strin
 /** Last queued write per file. Writes to the same file run one at a time; different files stay independent. */
 const fileWriteQueues = new Map<string, Promise<unknown>>();
 
-function serializeFileWrite<T>(target: string, task: () => Promise<T>): Promise<T> {
+export function serializeFileWrite<T>(target: string, task: () => Promise<T>): Promise<T> {
   const previous = fileWriteQueues.get(target) ?? Promise.resolve();
   const run = previous.catch(() => undefined).then(task);
   fileWriteQueues.set(target, run);

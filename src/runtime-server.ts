@@ -18,6 +18,8 @@ import type { SnowdomeResidentConfig } from './snowdome-config.js';
 import { isAllowedOrigin, isLoopbackAddress } from './ws-guard.js';
 import { SystemStatsSampler, type SystemStats } from './system-stats.js';
 import type { ScheduledTask } from './scheduled-tasks.js';
+import type { ApprovalRequest } from './approval-broker.js';
+import type { AskUserRequest } from './ask-user-broker.js';
 export type RuntimeEvent =
   | { type: 'SYSTEM_STATS'; payload: SystemStats & { timestamp: string } }
   | { type: 'STATE_CHANGE'; payload: { node: AgentState; status: 'running' | 'completed' } }
@@ -39,6 +41,7 @@ export type RuntimeEvent =
   | { type: 'ERROR'; payload: ErrorRecord }
   | { type: 'AGENT_NOTICE'; payload: { source: string; text: string; at: string } }
   | { type: 'CHAT_DELTA'; payload: { request_id: string; text: string } }
+  | { type: 'CHAT_RUN_STATUS'; payload: { request_id: string; status: 'running' | 'waiting_approval' } }
   | { type: 'CHAT_RESET'; payload: { request_id: string } }
   | { type: 'CHAT_TOOL'; payload: { request_id: string; name: string; arguments: string; result: string } }
   | { type: 'CHAT_REPLY'; payload: { request_id: string; content: string; model: string; saved_path?: string; usage?: { input_tokens: number; output_tokens: number; calls: number; duration_ms: number }; status?: TaskStatus; verification?: VerificationResult | undefined } }
@@ -65,8 +68,12 @@ export type RuntimeEvent =
   | { type: 'HOT_PLUG_RESULT'; payload: { ok: true; servers: McpServerEntry[]; statuses: McpServerStatus[]; retrying?: string[]; adapters: { enabled: boolean; residents: SnowdomeResidentConfig[]; statuses: Record<string, PlugStatus | undefined> }; skills: { name: string; enabled: boolean }[]; tools: { name: string; enabled: boolean }[] } | { ok: false; message: string } }
   | { type: 'WORKSPACE_RESULT'; payload: Record<string, unknown> & { request_id: string; kind: string } }
   | { type: 'BROWSER_AGENT_STATE'; payload: { paused: boolean } }
-  | { type: 'APPROVAL_REQUIRED'; payload: { approval_id: string; tool_name: string; summary: string; input: unknown } }
-  | { type: 'ASK_USER_REQUIRED'; payload: { ask_id: string; message: string; fields: unknown[] } }
+  | { type: 'APPROVAL_REQUIRED'; payload: ApprovalRequest }
+  | { type: 'APPROVAL_PENDING'; payload: { requests: ApprovalRequest[] } }
+  | { type: 'APPROVAL_SETTLED'; payload: { approval_id: string } }
+  | { type: 'ASK_USER_REQUIRED'; payload: AskUserRequest }
+  | { type: 'ASK_USER_PENDING'; payload: { requests: AskUserRequest[] } }
+  | { type: 'ASK_USER_SETTLED'; payload: { ask_id: string } }
   | { type: 'UPDATE_STATUS'; payload: import('./update-check.js').UpdateStatus }
   | { type: 'ROLLBACK_RESULT'; payload: { ok: true; restored: string[]; skipped: string[]; warning?: unknown } | { ok: false; message: string } };
 

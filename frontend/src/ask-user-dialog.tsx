@@ -12,6 +12,10 @@ export interface AskUserRequest {
   ask_id: string;
   message: string;
   fields: AskUserField[];
+  request_id?: string;
+  conversation_id?: string;
+  workspace?: string;
+  deadline?: number;
 }
 
 /** The backend treats no answer after this long as cancelled (AskUserBroker default). */
@@ -61,7 +65,7 @@ function collectValues(fields: AskUserField[], draft: Draft): { values: Record<s
 
 /** Structured question from the model. The operator can submit, decline, or let it time out. */
 export function AskUserDialog({ request, onRespond, now = Date.now }: AskUserDialogProps): ReactElement {
-  const [deadline] = useState(() => now() + ASK_USER_TIMEOUT_MS);
+  const [deadline] = useState(() => request.deadline ?? now() + ASK_USER_TIMEOUT_MS);
   const [remaining, setRemaining] = useState(() => Math.max(0, Math.ceil((deadline - now()) / 1000)));
   const [draft, setDraft] = useState<Draft>(() => initialDraft(request.fields));
   const [error, setError] = useState('');
@@ -101,6 +105,8 @@ export function AskUserDialog({ request, onRespond, now = Date.now }: AskUserDia
           <span className="approval-countdown">{remaining} 秒后视为取消</span>
         </div>
         <h3 id="ask-user-title">{request.message}</h3>
+        {request.conversation_id && <p>会话：{request.conversation_id}</p>}
+        {request.workspace && <p>工作区：{request.workspace}</p>}
         {hasFields && (
           <form className="ask-user-form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
             {request.fields.map((field) => (

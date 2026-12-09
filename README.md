@@ -155,7 +155,7 @@ npm run build:frontend
 npm test
 ```
 
-当前共有 69 个测试文件、302 个后端测试用例。并行运行偶尔会出现不稳定的失败，建议串行运行：
+当前共有 92 个测试文件、484 个后端测试用例。并行运行偶尔会出现不稳定的失败（网关相关用例对时序敏感），建议串行运行：
 
 ```powershell
 node --test --test-concurrency=1 dist/test/*.test.js

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { error, type HieroError } from './contracts.js';
+import { serializeFileWrite } from './basic-tools.js';
 
 export interface WriteSnapshot {
   path: string;
@@ -10,6 +11,7 @@ export interface WriteSnapshot {
   previous: string | null;
   /** Hash of the content the agent wrote, used to detect later human edits. */
   writtenHash: string;
+  requestId?: string;
 }
 
 export interface RollbackResult {
@@ -33,28 +35,36 @@ export class WriteSnapshotStore {
   private snapshots: WriteSnapshot[] = [];
 
   /** When `file` is set, snapshots survive restarts so a rollback can still run after the process exits. */
-  public constructor(private readonly file?: string) {
+  public constructor(private readonly file?: string, private readonly requestId?: string, private readonly parent?: WriteSnapshotStore) {
     if (file && existsSync(file)) {
       this.snapshots = JSON.parse(readFileSync(file, 'utf8')) as WriteSnapshot[];
     }
   }
+
+  public forRun(requestId: string): WriteSnapshotStore {
+    return new WriteSnapshotStore(undefined, requestId, this);
+  }
+
+  private root(): WriteSnapshotStore { return this.parent ?? this; }
 
   public async captureBeforeWrite(path: string): Promise<{ previous: string | null }> {
     return { previous: await readOrNull(path) };
   }
 
   public recordWrite(path: string, previous: string | null, written: string): void {
-    this.snapshots.push({ path, previous, writtenHash: hashContent(written) });
-    this.persist();
+    const root = this.root();
+    root.snapshots.push({ path, previous, writtenHash: hashContent(written), ...(this.requestId ? { requestId: this.requestId } : {}) });
+    root.persist();
   }
 
   public clear(): void {
-    this.snapshots = [];
-    this.persist();
+    const root = this.root();
+    root.snapshots = root.snapshots.filter((snapshot) => snapshot.requestId !== this.requestId);
+    root.persist();
   }
 
   public list(): WriteSnapshot[] {
-    return [...this.snapshots];
+    return this.root().snapshots.filter((snapshot) => snapshot.requestId === this.requestId);
   }
 
   private persist(): void {
@@ -65,34 +75,32 @@ export class WriteSnapshotStore {
 
   /** Reverts one file to its state before the agent's first write in this task. Returns false when a human edited it since. */
   public async revertFile(path: string): Promise<'restored' | 'skipped' | 'unknown'> {
-    const matching = this.snapshots.filter((snapshot) => snapshot.path === path);
-    const first = matching[0];
-    const last = matching.at(-1);
-    if (!first || !last) return 'unknown';
-    const current = await readOrNull(path);
-    if (hashContent(current) !== last.writtenHash) return 'skipped';
-    if (first.previous === null) await rm(path, { force: true });
-    else await writeFile(path, first.previous, 'utf8');
-    this.snapshots = this.snapshots.filter((snapshot) => snapshot.path !== path);
-    this.persist();
-    return 'restored';
+    return serializeFileWrite(path, async () => {
+      const root = this.root();
+      const matching = this.list().filter((snapshot) => snapshot.path === path);
+      const first = matching[0];
+      const last = matching.at(-1);
+      if (!first || !last) return 'unknown';
+      const firstIndex = root.snapshots.indexOf(first);
+      if (root.snapshots.slice(firstIndex).some((snapshot) => snapshot.path === path && snapshot.requestId !== this.requestId)) return 'skipped';
+      const current = await readOrNull(path);
+      if (hashContent(current) !== last.writtenHash) return 'skipped';
+      if (first.previous === null) await rm(path, { force: true });
+      else await writeFile(path, first.previous, 'utf8');
+      root.snapshots = root.snapshots.filter((snapshot) => !matching.includes(snapshot));
+      root.persist();
+      return 'restored';
+    });
   }
 
   /** Restores files in reverse write order. Files changed by a human since the agent wrote them are skipped. */
   public async rollback(): Promise<RollbackResult> {
     const result: RollbackResult = { restored: [], skipped: [] };
-    for (const snapshot of [...this.snapshots].reverse()) {
-      const current = await readOrNull(snapshot.path);
-      if (hashContent(current) !== snapshot.writtenHash) {
-        result.skipped.push(snapshot.path);
-        continue;
-      }
-      if (snapshot.previous === null) await rm(snapshot.path, { force: true });
-      else await writeFile(snapshot.path, snapshot.previous, 'utf8');
-      result.restored.push(snapshot.path);
+    for (const path of [...new Set(this.list().map((snapshot) => snapshot.path))].reverse()) {
+      const outcome = await this.revertFile(path);
+      if (outcome === 'restored') result.restored.push(path);
+      else if (outcome === 'skipped') result.skipped.push(path);
     }
-    this.snapshots = [];
-    this.persist();
     return result;
   }
 }

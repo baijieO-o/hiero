@@ -32,7 +32,13 @@ test('parseTaskModelOverrides drops invalid JSON, unknown keys and non-string va
 test('saveModelSettings persists HIERO_LLM_TASK_MODELS and sanitizes it', () => {
   const root = mkdtempSync(join(tmpdir(), 'hiero-task-models-'));
   writeFileSync(join(root, '.env'), 'OTHER=keep\n', 'utf8');
-  const runtime = Object.create(HieroRuntime.prototype) as HieroRuntime;
+  const runtime = Object.create(HieroRuntime.prototype) as unknown as {
+    saveModelSettings: HieroRuntime['saveModelSettings'];
+    activeChats: Map<string, AbortController>;
+    currentTaskId: string | undefined;
+  };
+  runtime.activeChats = new Map();
+  runtime.currentTaskId = undefined;
   runtime.saveModelSettings({ endpoint: '', model: '', tokens: '', task_models: { planning: ' m1 ', chat: '', bogus: 'x' } as never }, root);
   const text = readFileSync(join(root, '.env'), 'utf8');
   assert.ok(text.includes('OTHER=keep'));

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { createEditFileTool, createListDirTool, createReadFileTool, createSearchFilesTool, createWriteFileTool } from './basic-tools.js';
-import { createWebFetchTool, createWebSearchTool } from './web-tools.js';
+import { createWebFetchTool } from './web-tools.js';
+import { createWebEvidenceTools } from './web-evidence.js';
 import { BrowserSessions, createBrowserActionTools, createBrowserReadTools } from './browser-session.js';
 import { registerLoadSkillTool } from './skill-tool.js';
 import { CodeIndex, createSymbolSearchTool } from './code-index.js';
@@ -43,6 +44,7 @@ export interface ChatToolGatewayOptions {
   applyHotPlug?: boolean;
   categoryRules?: unknown;
   conversationId?: string | undefined;
+  requestId?: string | undefined;
 }
 
 /**
@@ -58,7 +60,9 @@ export function createChatToolGateway(deps: ChatToolGatewayDeps, workspacePath: 
   tools.register(createSearchFilesTool(workspacePath));
   tools.register(createWriteFileTool(workspacePath, deps.writeSnapshots));
   tools.register(createEditFileTool(workspacePath, deps.writeSnapshots));
-  tools.register(createWebSearchTool(process.env.HIERO_BRAVE_API_KEY));
+  const web = createWebEvidenceTools(process.env.HIERO_BRAVE_API_KEY);
+  tools.register(web.search);
+  tools.register(web.read);
   tools.register(createWebFetchTool());
   for (const tool of createBrowserReadTools(deps.browserSessions)) tools.register(tool);
   for (const tool of createBrowserActionTools(deps.browserSessions)) tools.register(tool);
@@ -102,7 +106,7 @@ export function createChatToolGateway(deps: ChatToolGatewayDeps, workspacePath: 
     inputSchema: z.object({ command: z.string().min(1) }),
     effect: 'external',
     execute: async (args) => {
-      const info = deps.processes.start(args.command, workspacePath, 'agent');
+      const info = deps.processes.start(args.command, workspacePath, 'agent', options.requestId ? { requestId: options.requestId, conversationId } : undefined);
       return { ok: true, id: info.id, status: info.status };
     },
   });

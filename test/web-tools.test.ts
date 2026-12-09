@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { assertFetchableUrl, fetchWebPage, htmlToText, isBlockedAddress, parseDuckDuckGoHtml, searchWeb } from '../src/web-tools.js';
+import { assertFetchableUrl, enrichWithPageText, fetchWebPage, htmlToText, isBlockedAddress, parseBingHtml, parseDuckDuckGoHtml, searchWeb, searchWebCached } from '../src/web-tools.js';
 
 test('isBlockedAddress rejects loopback, private, link-local and mapped private addresses', () => {
   for (const host of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '0.0.0.0', '::1', 'fd00::1', '::ffff:127.0.0.1', 'localhost', 'api.local']) {
@@ -62,7 +62,8 @@ test('searchWeb falls back to DuckDuckGo when no Brave key is set', async () => 
   const fetcher = (async (input: string | URL | Request) => { seenUrl = String(input); return new Response(html, { status: 200 }); }) as typeof fetch;
   const results = await searchWeb('hello world', 3, undefined, fetcher);
   assert.ok(seenUrl.startsWith('https://html.duckduckgo.com/html/'));
-  assert.deepEqual(results, [{ title: 'Ex Title', url: 'https://example.test/x', description: 'A snippet' }]);
+  assert.deepEqual(results.map(({ search_warnings, ...item }) => item), [{ title: 'Ex Title', url: 'https://example.test/x', description: 'A snippet' }]);
+  assert.match(results[0]?.search_warnings?.join('') ?? '', /Bing/);
 });
 
 test('searchWeb reports a DuckDuckGo bot-challenge page instead of returning no results', async () => {
@@ -79,6 +80,45 @@ test('parseDuckDuckGoHtml respects count and skips non-http links', () => {
   const block = (href: string) => `<div class="result"><a class="result__a" href="${href}">T</a><a class="result__snippet">S</a></div>`;
   const html = block('javascript:void(0)') + block('https://a.test') + block('https://b.test') + block('https://c.test');
   assert.deepEqual(parseDuckDuckGoHtml(html, 2).map((item) => item.url), ['https://a.test', 'https://b.test']);
+});
+
+test('parseBingHtml extracts title, url and caption from result items', () => {
+  const html = '<li class="b_algo"><h2><a href="https://a.test/x">A <strong>one</strong></a></h2><div class="b_caption"><p>Desc A</p></div></li>'
+    + '<li class="b_algo"><h2><a href="javascript:void(0)">skip</a></h2></li>'
+    + '<li class="b_algo"><h2><a href="https://b.test">B</a></h2><div class="b_caption"><p>Desc B</p></div></li>';
+  assert.deepEqual(parseBingHtml(html, 5), [
+    { title: 'A one', url: 'https://a.test/x', description: 'Desc A' },
+    { title: 'B', url: 'https://b.test', description: 'Desc B' },
+  ]);
+});
+
+test('searchWebCached serves repeated queries from cache without a second request', async () => {
+  let calls = 0;
+  const html = '<li class="b_algo"><h2><a href="https://a.test">A</a></h2><div class="b_caption"><p>D</p></div></li>';
+  const fetcher = (async () => { calls += 1; return new Response(html, { status: 200 }); }) as typeof fetch;
+  const first = await searchWebCached('cache me', 3, undefined, fetcher);
+  const callsAfterFirst = calls;
+  const second = await searchWebCached('cache me', 3, undefined, fetcher);
+  assert.deepEqual(second, first);
+  assert.equal(calls, callsAfterFirst);
+});
+
+test('enrichWithPageText fetches only the top results and keeps snippets when a page fails', async () => {
+  const fetched: string[] = [];
+  const fetcher = (async (input: string | URL | Request) => {
+    const href = input instanceof URL ? input.href : String(input);
+    fetched.push(href);
+    if (href.includes('broken')) throw new Error('network down');
+    return new Response('<p>Body text</p>', { status: 200, headers: { 'content-type': 'text/html' } });
+  }) as typeof fetch;
+  const lookup = (async () => [{ address: '93.184.216.34', family: 4 }]) as never;
+  const results = [1, 2, 3, 4].map((i) => ({ title: `t${i}`, url: i === 2 ? 'https://broken.example/x' : `https://ok${i}.example/`, description: `d${i}` }));
+  const enriched = await enrichWithPageText(results, fetcher, lookup);
+  assert.equal(fetched.length, 3);
+  assert.equal(enriched[0]?.content, 'Body text');
+  assert.equal(enriched[1]?.content, undefined);
+  assert.equal(enriched[1]?.description, 'd2');
+  assert.equal(enriched[3]?.content, undefined);
 });
 
 test('searchWeb sends the key in a header and maps results', async () => {
