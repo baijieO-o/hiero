@@ -9,7 +9,9 @@ import { ensureConversationWorktree, mergeConversationWorktree, removeConversati
 function makeRepo(): string {
   const root = mkdtempSync(join(tmpdir(), 'hiero-wt-'));
   execFileSync('git', ['init', '-q'], { cwd: root });
-  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root });
+  execFileSync('git', ['config', 'user.email', 't@t'], { cwd: root });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: root });
+  execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root });
   return root;
 }
 

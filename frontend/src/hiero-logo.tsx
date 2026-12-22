@@ -1,14 +1,13 @@
 // 空对话区的旋转标志：整体旋转，并作为一个整体淡入淡出。动画见 style.css 中 .hiero-logo 相关规则。
-export function HieroLogo() {
-  return (
-    <span className="hiero-logo-fade" aria-hidden="true">
-      <svg className="hiero-logo" viewBox="120 74 584 584" width="72" height="72" fill="none" stroke="url(#hiero-logo-grad)" strokeWidth="10" strokeLinecap="round">
-        <defs>
+export function HieroLogo({ compact = false }: { compact?: boolean }) {
+  const mark = (
+      <svg className={compact ? 'hiero-logo-mark' : 'hiero-logo'} viewBox="120 74 584 584" width={compact ? 16 : 72} height={compact ? 16 : 72} fill="none" stroke={compact ? 'currentColor' : 'url(#hiero-logo-grad)'} strokeWidth={compact ? 45 : 10} strokeLinecap="round" aria-hidden="true">
+        {!compact && <defs>
           <linearGradient id="hiero-logo-grad" x1="0" y1="0" x2="1" y2="1">
             <stop offset="0" stopColor="#a06bff" />
             <stop offset="1" stopColor="#3b82f6" />
           </linearGradient>
-        </defs>
+        </defs>}
         <path d="M552.0 123.5 A280 280 0 0 1 392.5 645.3" />
         <path d="M334.8 635.2 A280 280 0 0 1 185.5 530.6" />
         <path d="M156.2 479.9 A280 280 0 0 1 498.5 99.7" />
@@ -22,6 +21,6 @@ export function HieroLogo() {
         <path d="M412.0 554.0 L412.0 646.0" />
         <path d="M318.0 528.8 L272.0 608.5" />
       </svg>
-    </span>
   );
+  return compact ? mark : <span className="hiero-logo-fade" aria-hidden="true">{mark}</span>;
 }

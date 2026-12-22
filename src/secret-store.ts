@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { instanceDataDir } from './instance-data.js';
 
 /** Names the store accepts. Anything else is rejected so callers cannot stash arbitrary data. */
 export const SECRET_NAMES = ['HIERO_LLM_TOKENS', 'HIERO_LLM_PROVIDERS', 'HIERO_BRAVE_API_KEY'] as const;
@@ -30,7 +30,7 @@ export function isSecretName(name: string): name is SecretName {
  * an attacker who already runs code as the same user.
  */
 export class SecretStore {
-  constructor(private readonly dir: string = join(homedir(), '.hiero')) {}
+  constructor(private readonly dir: string = instanceDataDir()) {}
 
   private get filePath(): string {
     return join(this.dir, 'secrets.enc.json');

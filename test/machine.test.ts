@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ContextManager } from '../src/context-manager.js';
 import { error, HieroError, type HandoffDocument } from '../src/contracts.js';
+import { instanceWorkspaceDataDir } from '../src/instance-data.js';
 import { AgentState, AgentStateMachine } from '../src/state-machine.js';
 
 class MockExecNode {
@@ -63,6 +64,7 @@ test('runs execution failure through Rewind and restores a HandoffDocument in a 
     assert.deepEqual(restored, document);
     assert.equal(restored.current_state, AgentState.Handoff);
   } finally {
+    await rm(instanceWorkspaceDataDir(workspace), { recursive: true, force: true });
     await rm(workspace, { recursive: true, force: true });
   }
 });

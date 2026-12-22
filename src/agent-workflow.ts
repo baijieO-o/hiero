@@ -117,7 +117,7 @@ export class AgentWorkflow {
         this.transitionState(AgentState.Verify);
         const verification = await verify(task);
         this.options.onVerification?.(verification);
-        if (verification.verified) return { ...result, verification, retries };
+        if (verification.verified !== false) return { ...result, verification, retries };
         const failed = verification.checks.filter((check) => check.status === 'failed');
         await appendRegressionCases(task.workspace_path, task.task_id, failed.flatMap((check) => check.command && check.failureKind
           ? [{ command: check.command, failure_kind: check.failureKind, error_summary: check.errorSummary ?? check.reason ?? '' }]
@@ -137,7 +137,8 @@ export class AgentWorkflow {
         previousFailure = lastFailure;
         await appendReflection(task.workspace_path, task.task_id, retries + 1, previousFailure).catch(() => undefined);
       }
-      if (retries >= maxRetries) {
+      // Rewinding and replanning would discard the interruption history and could repeat an unknown effect.
+      if (this.options.resume || retries >= maxRetries) {
         const document = await this.handoff(task, goal, { completed_steps: [`Verification failed after ${retries + 1} attempt(s): ${lastFailure}`], next_steps: ['Review the failed checks and resume from the handoff checkpoint.'] });
         this.options.onHandoff?.(document);
         return { handoff: document, usedTokens: 0 };
@@ -163,7 +164,7 @@ export class AgentWorkflow {
       const verify = this.options.verify ?? ((t: TaskContract) => runVerification({ workspacePath: t.workspace_path, acceptanceCriteria: t.acceptance_criteria, permissionMode: t.permission_mode }));
       const result = await verify(task);
       this.options.onVerification?.(result);
-      if (result.verified) return undefined;
+      if (result.verified !== false) return undefined;
       const failed = result.checks.filter((check) => check.status === 'failed');
       return `Step verification failed. Fix the workspace before continuing:\n${failed.map((check) => `- ${check.criterion}: ${check.errorSummary ?? check.reason ?? 'failed'}`).join('\n')}`;
     };

@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { addDeepMemory, DEEP_MEMORY_ENTRY_LIMIT_CHARS, listDeepMemory, searchDeepMemory, setDeepMemoryEmbedder, setDeepMemoryEnabled, updateDeepMemory } from '../src/deep-memory.js';
+import { addDeepMemory, DEEP_MEMORY_ENTRY_LIMIT_CHARS, deepMemoryPath, listDeepMemory, searchDeepMemory, setDeepMemoryEmbedder, setDeepMemoryEnabled, updateDeepMemory } from '../src/deep-memory.js';
 import { cosineSimilarity, createEmbedder, embeddingConfigFromEnv } from '../src/embedding.js';
 
 // Fake embedder: vectors point along a topic axis so "install" and "package manager" are semantically close.
@@ -14,7 +14,11 @@ const topicEmbedder = async (texts: string[]): Promise<number[][]> => texts.map(
 
 async function withWorkspace(run: (workspace: string) => Promise<void>): Promise<void> {
   const workspace = await mkdtemp(join(tmpdir(), 'hiero-deep-memory-'));
-  try { await run(workspace); } finally { await rm(workspace, { recursive: true, force: true }); }
+  const memoryDir = dirname(deepMemoryPath('project', workspace));
+  try { await run(workspace); } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+    await rm(workspace, { recursive: true, force: true });
+  }
 }
 
 test('keyword recall ranks the matching project memory first', async () => {
@@ -151,9 +155,10 @@ test('updating a memory keeps its id and source', async () => {
 test('legacy entries without source or enabled fields load as enabled user memories', async () => {
   await withWorkspace(async (workspace) => {
     const { mkdir, writeFile } = await import('node:fs/promises');
-    await mkdir(join(workspace, '.agent'), { recursive: true });
+    const path = deepMemoryPath('project', workspace);
+    await mkdir(dirname(path), { recursive: true });
     const legacy = { id: 'legacy-1', scope: 'project', content: 'Use pnpm for installing dependencies', tags: [], created_at: '2024-01-01T00:00:00.000Z' };
-    await writeFile(join(workspace, '.agent', 'deep-memory.jsonl'), JSON.stringify(legacy) + '\n', 'utf8');
+    await writeFile(path, JSON.stringify(legacy) + '\n', 'utf8');
     const listed = await listDeepMemory(workspace);
     assert.equal(listed[0]?.enabled, undefined);
     assert.equal((await searchDeepMemory(workspace, 'install pnpm')).length, 1);

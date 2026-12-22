@@ -44,6 +44,8 @@ interface RegisteredTool<TInput, TResult> {
 
 建议：只读工具用 `effect: 'read'`；修改工作区文件用 `'workspace'`；访问外部系统用 `'external'` 并按实际情况设置 `irreversible`、`networkAccess`。
 
+内置工具给模型看的函数定义和网关的 Zod 校验是两层。新增或调整模型可见工具时，在函数 `description` 中写清何时使用、会产生什么结果和关键边界；在参数 `description` 中写清单位、标识符来源和分页或配套工具的用法，避免用说明暗示不存在的能力。描述不是授权，参数限制和审批仍以宿主为准。第三方 MCP 工具沿用服务端提供的 Schema。
+
 ### 路径安全
 
 涉及工作区路径时，使用 `resolveWorkspacePath`（位于 [src/basic-tools.ts](../src/basic-tools.ts)）。它会拒绝绝对路径、`..` 越界和符号链接逃逸。不要直接拼接字符串。
@@ -63,9 +65,11 @@ interface RegisteredTool<TInput, TResult> {
 - **聊天计划工具 `update_plan`**：模型用 `update_plan` 工具上报当前计划的步骤与状态，后端在 `src/chat-plan.ts` 做校验并发出 `CHAT_PLAN` 运行事件，前端据此渲染四区域运行面板中的「计划区」。修改计划结构时同步更新 `src/chat-tool-definitions.ts`、`src/chat-plan.ts` 与 `test/chat-plan.test.ts`。
 - **执行中干预（chat steering）**：聊天运行中用户发送的普通文本消息会进入 `src/chat-steer.ts` 的 `ChatSteerQueue`，下一次模型调用前由 `hiero-runtime.ts` 的 `applySteers` 应用。新增干预语义时保持队列与 `CHAT_STEER_*` 事件（`runtime-server.ts` 的 `RuntimeEvent` 联合）成对更新。
 
-## 4. 脚手架
+## 4. 派生与开发启动
 
-`create-hiero/` 会复制 `template/` 并安装依赖。`template/` 是 `src/`、`frontend/src/` 与依赖清单的快照，发布 create-hiero 前需要同步：把主仓库的源码复制进 `template/`，并保留模板自己的 `package.json`（`name: hiero-local`、`private: true`，不带发布用的 `bin`/`files`/`prepack`）。模板不包含 `test/` 与 `examples/`。同步后运行 `tsc --noEmit`（在 `template/` 下）和 `npm ci --dry-run` 验证。
+零号不包含 `create-hiero` 脚手架。按 [README 的清单](../README.md#从零号建立干净副本)建立副本，用 `start.bat` 启动。
+
+需要 Vite 热更新时，先停止正式工作台，避免默认端口冲突。分别在根目录运行 `npm start`，在 `frontend/` 运行 `npm run dev`，然后打开 `http://localhost:5173`。
 
 ## 5. 提交前检查
 

@@ -6,7 +6,7 @@ import { useShallow } from 'zustand/react/shallow';
 import type { ReactElement, SetStateAction } from 'react';
 import { usePreferences, useSubagentPreferences, useWorkspacePreferences, applyPreferenceTheme } from './settings';
 import { clearConsoleEntries, evaluateInPage, getDevtoolsSnapshot, subscribeDevtools } from './devtools';
-import { handleCodeCopy, renderMarkdown, renderPartialMarkdown, splitStreamingBlocks } from './markdown';
+import { handleCodeCopy, highlightCode, renderMarkdown, renderPartialMarkdown, splitStreamingBlocks } from './markdown';
 import { renderMarkmaps, renderMermaidBlocks } from './diagram-render';
 import { PermissionModePicker, isPermissionLabel, readStoredPermission } from './permission-mode';
 import { ApprovalDialog, type ApprovalDialogRequest } from './approval-dialog';
@@ -17,7 +17,6 @@ import { DiffPanel, requestWorktreeAction } from './diff-panel';
 import { ProcessPanel } from './process-panel';
 import { GitPanel } from './git-panel';
 import { UsagePanel } from './usage-panel';
-import { PanelHeader } from './panel-header';
 import { chatModelOptions, readStoredDefaultModel, readStoredModelCatalog } from './model-catalog-store';
 import { RUNTIME_WS_URL } from './runtime-url';
 import { SystemStatus } from './system-status';
@@ -31,6 +30,7 @@ import { FileManagerBuffer, requestOpenFile, setOpenPanelHandler } from './file-
 import { TerminalBuffer } from './terminal-panel';
 import { TaskList } from './task-list';
 import { HieroLogo } from './hiero-logo';
+import { OrganizationRunReview } from './organization-run-review';
 
 import { MAX_TEXT_PREVIEW_BYTES, classifyFile, folderNameFromEntry } from './dropped-files';
 import { FileRefChip, FilePreviewDialog, type DroppedFileRef } from './file-ref';
@@ -40,13 +40,16 @@ import { shortcutFromEvent, type ShortcutAction } from './shortcut-model';
 
 type RuntimeMessage = RuntimeSocketMessage;
 
-type PanelKind = 'chat' | 'debug' | 'settings' | 'schedules' | 'browser' | 'terminal' | 'files' | 'skills' | 'memory' | 'docs' | 'diff' | 'git' | 'usage' | 'process' | 'blank';
+type PanelKind = 'chat' | 'debug' | 'settings' | 'schedules' | 'task-history' | 'knowledge' | 'organization-check' | 'browser' | 'terminal' | 'files' | 'skills' | 'memory' | 'docs' | 'diff' | 'git' | 'usage' | 'process';
 
 const PANEL_TITLES: Record<PanelKind, string> = {
   chat: '对话',
   debug: '调试控制台',
   settings: '设置',
   schedules: '定时任务',
+  'task-history': '任务历史',
+  knowledge: '知识库',
+  'organization-check': '组织验收',
   browser: '浏览器',
   terminal: '终端',
   files: '文件管理器',
@@ -57,17 +60,16 @@ const PANEL_TITLES: Record<PanelKind, string> = {
   git: '源代码管理',
   usage: '成本 / 用量',
   process: '后台进程',
-  blank: '空缓存窗口',
 };
 
-const PANEL_KINDS = Object.keys(PANEL_TITLES).filter((kind) => kind !== 'blank') as PanelKind[];
+const PANEL_KINDS = Object.keys(PANEL_TITLES) as PanelKind[];
 
 // 单例面板：同一工作区只保留一个，重复打开时切换到已有面板
-const SINGLETON_PANEL_KINDS = new Set<PanelKind>(['memory', 'skills', 'usage', 'schedules', 'process', 'debug', 'settings', 'diff', 'git']);
+const SINGLETON_PANEL_KINDS = new Set<PanelKind>(['memory', 'skills', 'usage', 'schedules', 'task-history', 'knowledge', 'organization-check', 'process', 'debug', 'settings', 'diff', 'git']);
 // 顶部菜单分组：工作（日常交互）、资源（技能与记忆）、系统（用量与调试设置）；文档与布局单独放在布局组
 const MENU_GROUPS: { title: string; kinds: PanelKind[] }[] = [
  { title: '工作', kinds: ['chat', 'terminal', 'files', 'browser', 'diff', 'git'] },
- { title: '资源', kinds: ['skills', 'memory', 'schedules', 'process'] },
+ { title: '资源', kinds: ['skills', 'memory', 'knowledge', 'schedules', 'task-history', 'organization-check', 'process'] },
  { title: '系统', kinds: ['usage', 'debug', 'settings'] },
 ];
 const MENU_GROUPED_KINDS = new Set<PanelKind>(MENU_GROUPS.flatMap((group) => group.kinds));
@@ -146,13 +148,14 @@ const useWorkspaceStore = create<WorkspaceState>()(persist((set) => ({
   setBrowserUrl: (id, url) => set((state) => ({ browserUrls: { ...state.browserUrls, [id]: url } })),
 }), {
   name: 'hiero-workspace',
-  version: 1,
+  version: 2,
   migrate: (persisted, version) => {
     const state = persisted as Partial<WorkspaceState>;
-    if (version < 1 && state.buffers) {
-      return { ...state, buffers: state.buffers.map((buffer) => ({ ...buffer, workspaceId: DEFAULT_SCREEN })) } as WorkspaceState;
+    if (version < 2 && state.buffers) {
+      const buffers = state.buffers.filter((buffer) => Object.hasOwn(PANEL_TITLES, buffer.kind));
+      return { ...state, buffers: version < 1 ? buffers.map((buffer) => ({ ...buffer, workspaceId: DEFAULT_SCREEN })) : buffers };
     }
-    return state as WorkspaceState;
+    return state;
   },
 }));
 
@@ -160,32 +163,6 @@ const useWorkspaceStore = create<WorkspaceState>()(persist((set) => ({
 function activeWorkspaceRoot(): string | undefined {
   const state = useWorkspaceStore.getState();
   return state.roots[state.activeScreen] || undefined;
-}
-
-const COMMAND_ALIASES: Record<string, PanelKind> = {
-  CHAT: 'chat',
-  DBG: 'debug',
-  DEBUG: 'debug',
-  SET: 'settings',
-  SETTINGS: 'settings',
-  BROWSER: 'browser',
-  BR: 'browser',
-  WEB: 'browser',
-  TERMINAL: 'terminal',
-  TERM: 'terminal',
-  FILES: 'files',
-  FM: 'files',
-  DIFF: 'diff',
-  USAGE: 'usage',
-  PROCESS: 'process',
-  PROC: 'process',
-};
-
-function resolveCommand(input: string): PanelKind | null {
-  const key = input.trim().toUpperCase();
-  if (!key) return null;
-  if (key in COMMAND_ALIASES) return COMMAND_ALIASES[key];
-  return PANEL_KINDS.find((kind) => kind.toUpperCase() === key) ?? null;
 }
 
 interface ToolStep {
@@ -205,7 +182,7 @@ interface TraceEvent {
 }
 
 /** One ordered piece of an assistant turn: narration text or a tool call, in the order they happened. */
-type ChatSegment = { kind: 'text'; text: string } | { kind: 'tool'; step: ToolStep };
+type ChatSegment = { kind: 'text'; text: string } | { kind: 'tool'; step: ToolStep } | { kind: 'agent-result'; id: string; result: unknown };
 
 /** Appends a text delta, extending the last text segment when there is one. Returns a new array. */
 function appendTextSegment(segments: ChatSegment[], text: string): ChatSegment[] {
@@ -277,7 +254,7 @@ function summarizeSegments(segments: ChatSegment[]): { content: string; steps: T
   const steps: ToolStep[] = [];
   for (const segment of segments) {
     if (segment.kind === 'text') content += segment.text;
-    else steps.push(segment.step);
+    else if (segment.kind === 'tool') steps.push(segment.step);
   }
   return { content, steps };
 }
@@ -411,8 +388,6 @@ interface ChatState {
   browserPageToShare: string | null;
   shareBrowserPage: (url: string) => void;
   takeBrowserPageShare: () => string | null;
-  browserAgentPaused: boolean;
-  setBrowserAgentPaused: (paused: boolean) => void;
   options: ChatOptions;
   setOption: <K extends keyof ChatOptions>(key: K, value: ChatOptions[K]) => void;
   newConversation: () => void;
@@ -451,11 +426,12 @@ function readPathArgument(rawArguments: string): string {
   }
 }
 
+const COMPOSER_INTENTS = [
+  { label: '只分析', instruction: '【只分析】只收集必要的只读证据，说明发现、依据和不确定项；不修改文件、不执行会改变状态的操作。' },
+  { label: '先出计划', instruction: '【先出计划】先说明目标、步骤、风险和验收标准，列出需要我确认的决定；等我确认后再执行，不修改文件。' },
+  { label: '执行并验收', instruction: '【执行并验收】按当前权限和审批要求执行；完成后运行与任务直接相关的检查，报告改动、检查结果和未验证项。没有证据时不要宣称验收通过。' },
+];
 /** Messages to send to the backend: the summary covers the older part, so only the messages after it are sent. Divider rows are never sent. */
-const CHAT_SUGGESTIONS = ['总结当前工作区的项目结构', '帮我审查最近的代码改动', '列出可以优化的地方并说明风险'];
-/** Suggestions shown when the user has shared browser pages, so prompts match what the agent can already see. */
-const PAGE_SUGGESTIONS = ['检查这个页面的可访问性问题', '根据这个页面的内容，帮我整理一份要点', '对比这个页面与我的工作区实现'];
-
 function sendableHistory(conversation: Conversation, extra: ChatMessage[] = []): ChatMessage[] {
   return sendableMessages(conversation, extra);
 }
@@ -624,25 +600,6 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
         handleSideChannel(message);
         return;
       }
-      if (message.type === 'BROWSER_AGENT_STATE') {
-        set({ browserAgentPaused: message.payload?.paused === true });
-        return;
-      }
-      if (message.type === 'AGENT_NOTICE') {
-        // Proactive notes from a resident have no request. Each resident gets its own conversation, titled with its name.
-        const text = typeof message.payload?.text === 'string' ? message.payload.text : '';
-        const source = typeof message.payload?.source === 'string' ? message.payload.source : '居民';
-        if (!text) return;
-        const notice: ChatMessage = { role: 'assistant', content: text, completedAt: Date.now() };
-        const existing = get().conversations.find((conv) => conv.title === source);
-        if (existing) {
-          updateConversation(existing.id, (conv) => ({ ...conv, messages: [...conv.messages, notice], updatedAt: Date.now() }));
-        } else {
-          const created = { ...createConversation(), title: source, messages: [notice] };
-          set((state) => ({ conversations: [created, ...state.conversations] }));
-        }
-        return;
-      }
       const requestId = typeof message.payload?.request_id === 'string' ? message.payload.request_id : '';
       const request = requests.get(requestId);
       if (!request || !get().runsByRequestId[requestId]?.pending) return;
@@ -683,6 +640,9 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
           const path = readPathArgument(args);
           if (path) request.pendingFiles.push(path);
         }
+      } else if (message.type === 'CHAT_AGENT_RESULT' && typeof message.payload?.id === 'string') {
+        const { id, result } = message.payload;
+        updateRun(requestId, (state) => ({ streamingSegments: [...state.streamingSegments, { kind: 'agent-result', id, result }] }));
       } else if (message.type === 'CHAT_TRACE') {
         request.pendingTrace = parseTraceEvents(message.payload?.events);
       } else if (message.type === 'CHAT_REPLY') {
@@ -795,14 +755,6 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
     contextUsage: {},
     browserPageToShare: null,
     shareBrowserPage: (url) => set({ browserPageToShare: url }),
-    browserAgentPaused: false,
-    setBrowserAgentPaused: (paused) => {
-      const target = ensureSocket();
-      const payload = JSON.stringify({ type: 'browser_agent_pause', paused });
-      if (target.readyState === WebSocket.OPEN) target.send(payload);
-      else target.addEventListener('open', () => target.send(payload), { once: true });
-      set({ browserAgentPaused: paused });
-    },
     takeBrowserPageShare: () => {
       const url = get().browserPageToShare;
       if (url) set({ browserPageToShare: null });
@@ -990,7 +942,14 @@ const useChatStore = create<ChatState>()(persist((set, get) => {
   };
 }, {
   name: 'hiero-chat',
-  version: 1,
+  version: 2,
+  migrate: (persisted, version) => {
+    const state = persisted as Partial<ChatState>;
+    const options = state?.options;
+    return version < 2 && options && (options.permission === '自动' || options.permission === 'auto')
+      ? { ...state, options: { ...options, permission: '标准' } }
+      : state;
+  },
   partialize: (state) => ({ conversations: state.conversations, activeId: state.activeId, options: state.options }),
   storage: {
     getItem: (name) => {
@@ -1079,40 +1038,43 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
-function describeStep(step: ToolStep): { title: string; detail: string; body: string; failed: boolean } {
+type ToolStepView = { title: string; detail: string; path: string; body: string; failed: boolean; group?: 'read' | 'find' | 'search' | 'edit' | undefined };
+
+function describeStep(step: ToolStep): ToolStepView {
   const args = parseJsonObject(step.arguments) ?? {};
   const result = parseJsonObject(step.result);
-  const path = typeof args.path === 'string' ? args.path : '';
+  const path = typeof result?.path === 'string' ? result.path : typeof args.path === 'string' ? args.path : '';
+  const displayPath = typeof args.path === 'string' ? args.path : path;
   const errorText = result && typeof result.error === 'string' ? result.error : '';
+  const failures = result?.failures;
+  const partial = step.name === 'search_files' && !!failures && typeof failures === 'object' &&
+    'count' in failures && typeof failures.count === 'number' && failures.count > 0;
+  const base = { detail: displayPath, path, body: errorText || step.result, failed: Boolean(errorText) || partial };
+  if (errorText) return { ...base, title: step.name, detail: [displayPath, `失败：${errorText}`].filter(Boolean).join(' · ') };
   if (step.name === 'read_file') {
-    const content = result && typeof result.content === 'string' ? result.content : '';
-    const lineCount = content ? content.split(/\r?\n/).length : 0;
-    return {
-      title: `读取 ${path || '文件'}`,
-      detail: errorText ? `失败：${errorText}` : `${lineCount} 行`,
-      body: errorText || content || step.result,
-      failed: Boolean(errorText),
-    };
+    return { ...base, title: '读取', body: typeof result?.content === 'string' && result.content ? result.content : base.body,
+      group: path && typeof result?.content === 'string' ? 'read' : undefined };
   }
-  return { title: step.name, detail: path, body: errorText || step.result, failed: Boolean(errorText) };
+  if (step.name === 'find_files' || step.name === 'search_files') {
+    const find = step.name === 'find_files';
+    const term = find ? args.name : args.query;
+    const matches = find ? result?.files : result?.matches;
+    return { ...base, title: find ? '查找' : '搜索', detail: [typeof term === 'string' ? term : displayPath,
+      Array.isArray(matches) ? `${matches.length} 项结果` : '', partial ? '部分路径读取失败' : '', result?.truncated === true ? '结果已截断' : ''].filter(Boolean).join(' · '),
+      group: Array.isArray(matches) && !partial ? (find ? 'find' : 'search') : undefined };
+  }
+  if (step.name === 'edit_file' || step.name === 'write_file') {
+    const edit = step.name === 'edit_file';
+    const succeeded = edit ? typeof result?.replacements === 'number' && result.replacements > 0 : typeof result?.bytes === 'number';
+    return { ...base, title: edit ? (succeeded ? '已编辑' : '编辑') : (succeeded ? '已写入' : '写入'), group: path && succeeded ? 'edit' : undefined };
+  }
+  return { ...base, title: step.name };
 }
 
-function ToolChain({ steps }: { steps: ToolStep[] }): ReactElement {
-  return <div className="chat-steps">
-    {steps.map((step, index) => {
-      const view = describeStep(step);
-      return <details key={index} className={`chat-step${view.failed ? ' chat-step-failed' : ''}`}>
-        <summary>
-          <span className="chat-step-icon" aria-hidden="true">{view.failed ? '✕' : '✓'}</span>
-          <span className="chat-step-name">{view.title}</span>
-          <span className="chat-step-arg">{view.detail}</span>
-        </summary>
-        <div className="chat-step-body">
-          <pre>{view.body}</pre>
-        </div>
-      </details>;
-    })}
-  </div>;
+function formatToolRecord(step: ToolStep): string {
+  const { title, failed } = describeStep(step);
+  const name = title === step.name ? step.name : `${title}（${step.name}）`;
+  return `工具：${name}${failed ? ' · 失败' : ''}\n参数：\n${step.arguments}\n结果：\n${step.result}`;
 }
 
 function parseChatUsage(raw: unknown): ChatUsage | undefined {
@@ -1173,22 +1135,142 @@ function markImageFailed(target: EventTarget | null): void {
 
 /** Renders narration text and tool rows in the order they happened, like Copilot's chat. */
 function SegmentList({ segments, streaming }: { segments: ChatSegment[]; streaming?: boolean }): ReactElement {
-  return <div className="chat-segments">
-    {segments.map((segment, index) => {
-      if (segment.kind === 'tool') return <ToolRow key={index} step={segment.step} />;
-      if (!segment.text) return null;
-      return <FadingStreamingText key={index} text={segment.text} streaming={!!streaming} />;
-    })}
-  </div>;
+  const rows: ReactElement[] = [];
+  const terminals = collectTerminalRecords(segments);
+  let batch: ToolStepView[] = [];
+  let batchStart = 0;
+  const flush = () => {
+    const first = batch[0];
+    if (!first) return;
+    const children = batch.map((view, index) => <ToolRow key={index} view={view} />);
+    if (first.group) {
+      const paths = (group: 'read' | 'edit') => new Set(batch.filter((view) => view.group === group).map((view) => view.path)).size;
+      const reads = paths('read');
+      const edits = paths('edit');
+      const finds = batch.filter((view) => view.group === 'find').length;
+      const searches = batch.filter((view) => view.group === 'search').length;
+      const title = [reads && `已读取 ${reads} 个路径`, finds && `已查找 ${finds} 次`, searches && `已搜索 ${searches} 次`, edits && `已更改 ${edits} 个文件`].filter(Boolean).join('，');
+      rows.push(<details key={batchStart} className="chat-step chat-step-group">
+        <summary><span className="chat-step-icon" aria-hidden="true">{edits ? <PencilIcon /> : <SelectIcon />}</span>{title}</summary>
+        <div className="chat-step-children">{children}</div>
+      </details>);
+    } else {
+      rows.push(<ToolRow key={batchStart} view={first} />);
+    }
+    batch = [];
+  };
+  segments.forEach((segment, index) => {
+    if (segment.kind === 'agent-result') return;
+    if (segment.kind === 'text') {
+      if (!segment.text) return;
+      flush();
+      rows.push(<FadingStreamingText key={index} text={segment.text} streaming={!!streaming} />);
+      return;
+    }
+    if (terminals.has(index)) {
+      flush();
+      const terminal = terminals.get(index);
+      if (terminal) rows.push(<TerminalRow key={index} record={terminal} />);
+      return;
+    }
+    const view = describeStep(segment.step);
+    if (!view.group || !batch[0]?.group || (batch[0].group === 'edit') !== (view.group === 'edit')) flush();
+    if (!batch.length) batchStart = index;
+    batch.push(view);
+    if (!view.group) flush();
+  });
+  flush();
+  return <div className="chat-segments">{rows}</div>;
 }
 
-function ToolRow({ step }: { step: ToolStep }): ReactElement {
-  const view = describeStep(step);
+type TerminalRecord = {
+  language: string;
+  commands: string[];
+  status: string;
+  exitCode?: number;
+  lines?: { stream: 'stdout' | 'stderr'; text: string }[];
+  truncated?: boolean;
+  spawnFailed?: boolean;
+  stopRequested?: boolean;
+  errors: string[];
+};
+
+function collectTerminalRecords(segments: ChatSegment[]): Map<number, TerminalRecord | null> {
+  const cards = new Map<number, TerminalRecord | null>();
+  const byId = new Map<string, TerminalRecord>();
+  segments.forEach((segment, index) => {
+    if (segment.kind !== 'tool') return;
+    const { name, arguments: raw, result: output } = segment.step;
+    if (!['start_process', 'open_shell', 'read_process', 'write_process', 'stop_process'].includes(name)) return;
+    const args = parseJsonObject(raw);
+    const result = parseJsonObject(output);
+    if (name === 'start_process' || name === 'open_shell') {
+      const id = typeof result?.id === 'string' ? result.id : '';
+      const record: TerminalRecord = { language: args?.shell === 'bash' ? 'bash' : 'powershell',
+        commands: typeof args?.command === 'string' ? [args.command] : [], status: typeof result?.status === 'string' ? result.status : '',
+        errors: typeof result?.error === 'string' ? [result.error] : [] };
+      if (!record.status && !record.errors.length) return;
+      cards.set(index, record);
+      if (id) byId.set(id, record);
+      return;
+    }
+    const record = typeof args?.id === 'string' ? byId.get(args.id) : undefined;
+    if (!record || !result) return;
+    if (typeof result.error === 'string') record.errors.push(`${name}: ${result.error}`);
+    else if (name === 'read_process' && typeof result.status === 'string') {
+      record.status = result.status;
+      if (typeof result.exitCode === 'number') record.exitCode = result.exitCode;
+      else delete record.exitCode;
+      record.spawnFailed = result.spawnFailed === true;
+      record.truncated = result.truncated === true;
+      if (Array.isArray(result.lines)) record.lines = result.lines.filter((line: unknown): line is NonNullable<TerminalRecord['lines']>[number] =>
+        !!line && typeof line === 'object' && 'stream' in line && (line.stream === 'stdout' || line.stream === 'stderr') && 'text' in line && typeof line.text === 'string');
+    } else if (name === 'write_process' && result.input_sent === true && typeof args?.input === 'string') record.commands.push(args.input);
+    else if (name === 'stop_process' && result.stop_requested === true) record.stopRequested = true;
+    else return;
+    cards.set(index, null);
+  });
+  return cards;
+}
+
+function TerminalRow({ record }: { record: TerminalRecord }): ReactElement {
+  const command = record.commands.join('\n');
+  const highlighted = useMemo(() => highlightCode(command, record.language), [command, record.language]);
+  const failed = record.spawnFailed || (record.exitCode !== undefined && record.exitCode !== 0) || record.errors.length > 0;
+  const status = record.spawnFailed ? '启动失败'
+    : record.exitCode !== undefined ? `退出码 ${record.exitCode}`
+    : record.status === 'stopped' ? '已停止'
+    : record.stopRequested ? '已请求停止'
+    : record.status === 'running' ? '最后状态：运行中'
+    : record.status === 'exited' ? '已退出（无退出码）'
+    : record.errors.length ? '执行失败' : '状态未确认';
+  const summary = record.commands[0] ?? (record.language === 'powershell' ? 'PowerShell' : 'Bash');
+  const lines = record.lines;
+  return <details className="chat-step chat-terminal">
+    <summary>
+      <svg className="chat-step-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2" /><path d="m4 5 2.5 2.5L4 10m4 0h3.5" /></svg>
+      <span className="chat-step-name">终端</span>
+      <code className="chat-step-arg" title={summary}>{summary}</code>
+      <span className={`chat-terminal-status${failed ? ' is-error' : ''}`}>{status}</span>
+    </summary>
+    <div className="chat-terminal-body">
+      {command && <pre className="chat-terminal-command" aria-label="命令" tabIndex={0}><code dangerouslySetInnerHTML={{ __html: highlighted }} /></pre>}
+      <div className="chat-terminal-output">
+        {lines?.length ? <pre aria-label="输出" tabIndex={0}>{lines.map(({ stream, text }, i) => <span key={i} className={stream === 'stderr' ? 'is-error' : undefined}>{text}{i < lines.length - 1 ? '\n' : ''}</span>)}</pre>
+          : <span>{lines ? '本次读取没有输出' : '尚未读取输出'}</span>}
+        {record.truncated && <div>输出已截断</div>}
+        {record.errors.map((error, i) => <div key={i} className="is-error">{error}</div>)}
+      </div>
+    </div>
+  </details>;
+}
+
+function ToolRow({ view }: { view: ToolStepView }): ReactElement {
   return <details className={`chat-step${view.failed ? ' chat-step-failed' : ''}`}>
     <summary>
-      <span className="chat-step-icon" aria-hidden="true">{view.failed ? '✕' : '✓'}</span>
+      <span className="chat-step-icon" aria-hidden="true">{view.failed ? '✕' : view.group === 'edit' ? <PencilIcon /> : <CheckIcon />}</span>
       <span className="chat-step-name">{view.title}</span>
-      <span className="chat-step-arg">{view.detail}</span>
+      {view.detail && <span className="chat-step-arg" title={view.detail}>{view.detail}</span>}
     </summary>
     <div className="chat-step-body">
       <pre>{view.body}</pre>
@@ -1241,18 +1323,37 @@ function ReplyStatusCard({ status }: { status: ReplyStatus }): ReactElement {
 }
 
 function ChatMessageView({ role, content, images, files, steps, segments, usage, model, status, trace, completedAt, onRewind, onFork, onEditResend, rewindDisabled, anchorIndex }: { role: ChatMessage['role']; content: string; images?: string[]; files?: string[]; steps?: ToolStep[]; segments?: ChatSegment[]; usage?: ChatUsage; model?: string; status?: ReplyStatus; trace?: TraceEvent[]; completedAt?: number; onRewind?: () => void; onFork?: () => void; onEditResend?: (text: string) => void; rewindDisabled?: boolean; anchorIndex?: number }): ReactElement {
-  const [copied, setCopied] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<{ mode: 'text' | 'process'; ok: boolean }>();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(content);
   const [timeVisible, setTimeVisible] = useState(false);
   const idleTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(idleTimer.current), []);
-  const copy = () => {
-    navigator.clipboard.writeText(content).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1200);
-    }).catch(() => undefined);
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    window.clearTimeout(idleTimer.current);
+    window.clearTimeout(copyTimer.current);
+  }, []);
+  const hasSegments = segments !== undefined && segments.length > 0;
+  const hasToolRecords = hasSegments ? segments.some((segment) => segment.kind === 'tool') : !!steps?.length;
+  const copy = async (mode: 'text' | 'process') => {
+    const blocks = mode === 'process'
+      ? hasSegments
+        ? segments.map((segment) => segment.kind === 'text' ? segment.text : segment.kind === 'tool' ? formatToolRecord(segment.step) : '')
+        : [...(steps ?? []).map(formatToolRecord), content]
+      : [content];
+    try {
+      await navigator.clipboard.writeText(blocks.filter(Boolean).join('\n\n'));
+      window.clearTimeout(copyTimer.current);
+      setCopyFeedback({ mode, ok: true });
+      copyTimer.current = window.setTimeout(() => setCopyFeedback(undefined), 1200);
+    } catch (error) {
+      window.clearTimeout(copyTimer.current);
+      console.error('无法复制聊天消息', error);
+      setCopyFeedback({ mode, ok: false });
+    }
   };
+  const copiedText = copyFeedback?.mode === 'text' && copyFeedback.ok;
+  const copiedProcess = copyFeedback?.mode === 'process' && copyFeedback.ok;
   const showTimeUntilIdle = () => {
     setTimeVisible(true);
     window.clearTimeout(idleTimer.current);
@@ -1265,7 +1366,6 @@ function ChatMessageView({ role, content, images, files, steps, segments, usage,
   const bubble = <div className={`chat-message chat-${role}`} data-message-index={anchorIndex}>
     <div className="chat-message-head">
       <span className="chat-role">{role === 'user' ? '你' : 'Hiero'}</span>
-      <button type="button" className="chat-copy" onClick={copy} aria-label={copied ? '已复制' : '复制消息'} title={copied ? '已复制' : '复制消息'}>{copied ? <CheckIcon /> : <CopyIcon />}</button>
     </div>
     {images && images.length > 0 && <div className="chat-images">
       {images.map((src, index) => <img key={index} src={src} alt={`上传的图片 ${index + 1}`} />)}
@@ -1291,10 +1391,10 @@ function ChatMessageView({ role, content, images, files, steps, segments, usage,
           <button type="button" className="chat-edit-submit" disabled={!draft.trim()} onClick={() => { setEditing(false); onEditResend(draft); }}>重新发送</button>
         </div>
       </div>
-      : segments && segments.length > 0
+      : hasSegments
       ? <SegmentList segments={segments} />
       : <>
-        {steps && steps.length > 0 && <ToolChain steps={steps} />}
+        {steps && steps.length > 0 && <SegmentList segments={steps.map((step) => ({ kind: 'tool', step }))} />}
         {content && (onEditResend && !rewindDisabled
           ? <div className="chat-editable" role="button" tabIndex={0} title="单击可编辑" onClick={() => { setDraft(content); setEditing(true); }} onKeyDown={(event) => { if (event.key === 'Enter') { setDraft(content); setEditing(true); } }}>
             <MarkdownBody content={content} />
@@ -1318,12 +1418,19 @@ function ChatMessageView({ role, content, images, files, steps, segments, usage,
       <span>派生对话</span><GitForkIcon />
     </button>}
   </div>;
-  if (checkpoint) return <>{checkpoint}{bubble}</>;
-  if (role !== 'assistant' || completedAt === undefined) return bubble;
-  return <div className={`chat-message-wrap chat-${role}`} onPointerEnter={showTimeUntilIdle} onPointerMove={showTimeUntilIdle} onPointerLeave={hideTime}>
-    {bubble}
-    <div className={`chat-timestamp${timeVisible ? ' is-visible' : ''}`}>{formatMessageTime(completedAt)}</div>
-  </div>;
+  const timestamp = role === 'assistant' ? completedAt : undefined;
+  return <>
+    {checkpoint}
+    <div className={`chat-message-wrap chat-${role}`} onPointerEnter={timestamp !== undefined ? showTimeUntilIdle : undefined} onPointerMove={timestamp !== undefined ? showTimeUntilIdle : undefined} onPointerLeave={timestamp !== undefined ? hideTime : undefined}>
+      {bubble}
+      <div className="chat-message-actions">
+        <button type="button" className="chat-copy" onClick={() => void copy('text')} aria-label={copiedText ? '已复制' : '复制消息'} title={copiedText ? '已复制' : '复制消息'}>{copiedText ? <CheckIcon /> : <CopyIcon />}</button>
+        {role === 'assistant' && hasToolRecords && <button type="button" className="chat-copy" onClick={() => void copy('process')} title="按顺序复制回复和工具调用记录">{copiedProcess ? '过程已复制' : '复制过程'}</button>}
+        {copyFeedback?.ok === false && <span className="chat-copy-error" role="alert">复制失败</span>}
+        {timestamp !== undefined && <div className={`chat-timestamp${timeVisible ? ' is-visible' : ''}`}>{formatMessageTime(timestamp)}</div>}
+      </div>
+    </div>
+  </>;
 }
 
 function formatMessageTime(timestamp: number): string {
@@ -1383,7 +1490,7 @@ const StreamingBubble = memo(function StreamingBubble(): ReactElement {
     if (log.dataset.userScrolledUp === 'true') return;
     log.scrollTop = log.scrollHeight;
   }, [autoScroll, segments]);
-  const hasOutput = segments.some((segment) => segment.kind === 'tool' || segment.text.length > 0);
+  const hasOutput = segments.some((segment) => segment.kind === 'tool' || (segment.kind === 'text' && segment.text.length > 0));
   return <div ref={anchor}>
     {hasOutput
       ? <div className="chat-message chat-assistant chat-streaming">
@@ -1402,6 +1509,174 @@ function useConversationInput<T>(conversationId: string, initial: T): [T, (chang
   }))];
 }
 
+interface CollaborationEntry {
+  id: string;
+  title: string;
+  mode: string;
+  brief: string;
+  status: string;
+  dependencies: string[];
+  report: Record<string, unknown> | null;
+  takeover?: string;
+}
+
+function collectCollaborationEntries(segments: ChatSegment[]): CollaborationEntry[] {
+  const entries = new Map<string, CollaborationEntry>();
+  const applyReport = (entry: CollaborationEntry, report: Record<string, unknown>) => {
+    entry.status = typeof report.status === 'string' ? report.status : report.error ? 'failed' : 'unknown';
+    entry.report = report;
+  };
+  for (const segment of segments) {
+    if (segment.kind === 'agent-result') {
+      const entry = entries.get(segment.id);
+      const report = segment.result;
+      if (entry && report && typeof report === 'object' && !Array.isArray(report)) applyReport(entry, report as Record<string, unknown>);
+      continue;
+    }
+    if (segment.kind !== 'tool') continue;
+    const { step } = segment;
+    if (!['task', 'delegate_read', 'delegate_write', 'delegate_task', 'read_agent', 'list_agents', 'take_over_agent'].includes(step.name)) continue;
+    const output = parseJsonObject(step.result);
+    if (!output) continue;
+    if (step.name === 'take_over_agent') {
+      const entry = typeof output.id === 'string' ? entries.get(output.id) : undefined;
+      if (entry && output.status === 'takeover_recorded' && typeof output.reason === 'string') entry.takeover = output.reason;
+      continue;
+    }
+    if (step.name === 'list_agents') {
+      if (!Array.isArray(output.agents)) continue;
+      for (const agent of output.agents) {
+        const entry = typeof agent?.id === 'string' ? entries.get(agent.id) : undefined;
+        if (entry && !entry.report && typeof agent.status === 'string') entry.status = agent.status;
+      }
+      continue;
+    }
+    if (step.name === 'read_agent') {
+      const entry = typeof output.id === 'string' ? entries.get(output.id) : undefined;
+      if (entry && output.result && typeof output.result === 'object' && !Array.isArray(output.result)) applyReport(entry, output.result as Record<string, unknown>);
+      else if (entry && !entry.report && typeof output.status === 'string') entry.status = output.status;
+      continue;
+    }
+    const id = step.name === 'task' ? output.id : output.subtask_id;
+    if (typeof id !== 'string' || !id) continue;
+    const args = parseJsonObject(step.arguments);
+    const task = typeof args?.task === 'string' ? args.task : '';
+    const title = typeof args?.goal === 'string' && args.goal.trim() ? args.goal : task.split('\n', 1)[0] || '子任务';
+    const mode = step.name === 'task' ? (args?.mode ?? 'read') : step.name === 'delegate_read' ? 'read' : step.name === 'delegate_write' ? 'write' : 'general';
+    const dependencies = step.name === 'task' && Array.isArray(args?.depends_on)
+      ? [...new Set(args.depends_on.filter((value): value is string => typeof value === 'string' && value !== id))] : [];
+    const entry: CollaborationEntry = { id, title, mode: mode === 'read' ? '只读委派' : mode === 'write' ? '写入委派' : '通用委派', brief: JSON.stringify(args ?? step.arguments, null, 2), status: typeof output.status === 'string' ? output.status : 'started', dependencies, report: null };
+    if (step.name !== 'task') applyReport(entry, output);
+    entries.set(id, entry);
+  }
+  return [...entries.values()].reverse();
+}
+
+const COLLABORATION_STATUS: Record<string, string> = {
+  started: '已提交', running: '记录为运行中', completed: '已完成', failed: '失败', cancelled: '已取消',
+  queued: '排队中', waiting_dependencies: '等待前置任务', blocked: '前置任务未完成', turn_limit: '轮数已耗尽',
+  budget_exceeded: '预算已耗尽', budget_exhausted: '预算已耗尽', needs_review: '待复核', interrupted: '已中断', unknown: '状态未知',
+};
+
+function CollaborationHall({ entries }: { entries: CollaborationEntry[] }): ReactElement {
+  const [selectedId, setSelectedId] = useState<string>();
+  const [view, setView] = useState<'conversation' | 'organization'>('conversation');
+  const hallRef = useRef<HTMLElement>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [fullscreenError, setFullscreenError] = useState('');
+  useEffect(() => {
+    const syncFullscreen = () => setFullscreen(document.fullscreenElement === hallRef.current);
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    return () => document.removeEventListener('fullscreenchange', syncFullscreen);
+  }, []);
+
+  async function toggleFullscreen(): Promise<void> {
+    const hall = hallRef.current;
+    if (!hall) return;
+    setFullscreenError('');
+    if (!document.fullscreenEnabled) {
+      setFullscreenError('当前浏览器窗口不支持全屏。');
+      return;
+    }
+    const exiting = document.fullscreenElement === hall;
+    try {
+      if (exiting) await document.exitFullscreen();
+      else await hall.requestFullscreen();
+    } catch (error) {
+      console.warn('协作大厅切换全屏失败', error);
+      setFullscreenError(exiting ? '无法退出全屏，请按 Esc。' : '无法进入全屏，浏览器可能限制了此操作。');
+    }
+  }
+
+  const selected = entries.find((entry) => entry.id === selectedId);
+  const byId = new Map(entries.map((entry, index) => [entry.id, { entry, index }]));
+  const rowY = (index: number) => 42 + 76 * index;
+  const rootY = (rowY(0) + rowY(entries.length - 1)) / 2;
+  return <section ref={hallRef} id="chat-collaboration-hall" className="chat-collaboration" aria-label="协作大厅">
+    <header><strong>协作大厅</strong><span>当前对话 · {entries.length} 个子任务</span>
+      <button type="button" className="chat-collaboration-fullscreen" onClick={() => void toggleFullscreen()}>
+        {fullscreen ? '退出全屏' : '全屏'}
+      </button>
+    </header>
+    {fullscreenError && <p className="chat-error" role="alert">{fullscreenError}</p>}
+    <div className="chat-collaboration-views" role="group" aria-label="大厅视图">
+      <button type="button" className="ghost-button" aria-pressed={view === 'conversation'} onClick={() => setView('conversation')}>对话委派</button>
+      <button type="button" className="ghost-button" aria-pressed={view === 'organization'} onClick={() => setView('organization')}>组织运行</button>
+    </div>
+    <div hidden={view !== 'organization'}><OrganizationRunReview wsUrl={RUNTIME_WS_URL} /></div>
+    <div hidden={view !== 'conversation'}>
+    {entries.length === 0 ? <p>当前对话还没有可查看的子任务记录。</p> : <div className="chat-collaboration-grid">
+      <div className="chat-collaboration-map">
+        <div className="chat-collaboration-legend"><span>实线：主 Agent 委派</span><span>虚线箭头：指向前置任务</span></div>
+        <div className="chat-collaboration-scroll" role="region" aria-label="Agent 关系图" tabIndex={0}>
+          <div className="chat-collaboration-diagram" style={{ height: rowY(entries.length - 1) + 42 }}>
+            <svg width="100%" height="100%" aria-hidden="true" focusable="false">
+              {entries.map((entry, index) => <path key={entry.id} className="chat-collaboration-branch" data-connected={entry.id === selected?.id}
+                d={`M 104 ${rootY} H 119 V ${rowY(index)} H 142`} />)}
+              {entries.flatMap((entry, index) => entry.dependencies.map((dependency, edge) => {
+                const prerequisite = byId.get(dependency);
+                if (!prerequisite) return null;
+                const from = rowY(index), to = rowY(prerequisite.index);
+                const lane = 360 + 9 * ((index + edge) % 4);
+                return <g key={`${entry.id}:${dependency}`} className="chat-collaboration-dependency" data-connected={entry.id === selected?.id || dependency === selected?.id}>
+                  <path d={`M 344 ${from} C ${lane} ${from}, ${lane} ${from}, ${lane} ${(from + to) / 2} S ${lane} ${to}, 348 ${to}`} />
+                  <path className="chat-collaboration-arrow" d={`M 351 ${to - 4} L 345 ${to} L 351 ${to + 4}`} />
+                </g>;
+              }))}
+            </svg>
+            <strong className="chat-collaboration-root" style={{ top: rootY }}>主 Agent</strong>
+            <ul aria-label="子 Agent 节点">
+              {entries.map((entry, index) => <li key={entry.id} style={{ top: rowY(index) }}><button type="button" title={entry.title}
+                aria-pressed={entry.id === selected?.id} onClick={() => setSelectedId(entry.id)}>
+                <strong>{entry.title}</strong><span>{entry.mode} · {COLLABORATION_STATUS[entry.status] ?? entry.status}</span>
+                {entry.takeover && <span>主 Agent 接管</span>}
+              </button></li>)}
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div className="chat-collaboration-detail">
+        {selected ? <>
+          <h3>{selected.title}</h3>
+          <p>{selected.mode} · {COLLABORATION_STATUS[selected.status] ?? selected.status} · 只读记录</p>
+          {selected.dependencies.length > 0 && <div className="chat-collaboration-prerequisites">前置任务：{selected.dependencies.map((id) => {
+            const prerequisite = byId.get(id)?.entry;
+            return prerequisite ? <button type="button" key={id} onClick={() => setSelectedId(id)}>{prerequisite.title}</button>
+              : <span key={id} title={id}>记录缺失（{id}）</span>;
+          })}</div>}
+          {selected.takeover && <p>主 Agent 接管：{selected.takeover}</p>}
+          {typeof selected.report?.summary === 'string' && <div className="chat-collaboration-summary">{selected.report.summary}</div>}
+          {typeof selected.report?.error === 'string' && <p className="chat-error">{selected.report.error}</p>}
+          {!selected.report && <p>当前对话尚无这项委派的结果记录。</p>}
+          <details><summary>委派参数</summary><pre>{selected.brief}</pre></details>
+          {selected.report && <details><summary>原始结果与工具记录</summary><pre>{JSON.stringify(selected.report, null, 2)}</pre></details>}
+        </> : <p>选择一个子 Agent 查看委派与结果。</p>}
+      </div>
+    </div>}
+    </div>
+  </section>;
+}
+
 function ChatPanel(): ReactElement {
   const runs = useChatStore((state) => state.runsByRequestId);
   const runLabel = (conversationId: string): string => {
@@ -1418,9 +1693,20 @@ function ChatPanel(): ReactElement {
   const backgroundConversation = conversations.find((conv) => conv.id !== activeId && activeRuns[conv.id]);
   const sendBlocked = compacting;
   const [draft, setDraft] = useConversationInput(activeId, '');
-  const [sharedPageUrls, setSharedPageUrls] = useConversationInput<string[]>(activeId, []);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const draftIntent = COMPOSER_INTENTS.find(({ instruction }) => draft.endsWith(`\n\n${instruction}`));
+  const changeDraftIntent = (label: string): void => {
+    const next = COMPOSER_INTENTS.find((intent) => intent.label === label);
+    const goal = draftIntent ? draft.slice(0, -draftIntent.instruction.length - 2) : draft;
+    setDraft(next ? `${goal}\n\n${next.instruction}` : goal);
+    requestAnimationFrame(() => {
+      composerRef.current?.focus();
+      composerRef.current?.setSelectionRange(goal.length, goal.length);
+    });
+  };
+  const [sharedPageUrls, setSharedPageUrls] = useConversationInput<string[]>(activeId, []);
   const [sessionInfoOpen, setSessionInfoOpen] = useState(false);
+  const [collaborationOpen, setCollaborationOpen] = useState(false);
   const [runBoardCollapsed, setRunBoardCollapsed] = useState<boolean>(() => localStorage.getItem('hiero-run-board-collapsed') === '1');
   const toggleRunBoard = () => setRunBoardCollapsed((value) => {
     localStorage.setItem('hiero-run-board-collapsed', value ? '0' : '1');
@@ -1508,6 +1794,11 @@ function ChatPanel(): ReactElement {
   const logRef = useRef<HTMLDivElement>(null);
   const active = conversations.find((conv) => conv.id === activeId) ?? conversations[0];
   const messages = active?.messages ?? [];
+  const collaborationEntries = collaborationOpen ? collectCollaborationEntries([
+    ...messages.flatMap((message) => message.segments ?? message.steps?.map((step): ChatSegment => ({ kind: 'tool', step })) ?? []),
+    ...streamingSegments,
+  ]) : [];
+  const isEmptyChat = messages.length === 0 && !pending;
   useEffect(() => {
     const sharedUrl = takeBrowserPageShare();
     if (!sharedUrl) return;
@@ -1701,7 +1992,7 @@ function ChatPanel(): ReactElement {
   };
   const sessionUsage = summarizeSessionUsage(messages);
   return <section className="panel-content chat-panel">
-    <div className={sidebarCollapsed ? 'chat-layout chat-layout-collapsed' : 'chat-layout'} style={{ gridTemplateColumns: sidebarCollapsed ? '0 0 minmax(0, 1fr)' : `${sidebarWidth}px 6px minmax(0, 1fr)` }}>
+    <div className={sidebarCollapsed ? 'chat-layout chat-layout-collapsed' : 'chat-layout'} style={{ gridTemplateColumns: sidebarCollapsed ? '0 0 minmax(0, 1fr)' : `clamp(0px, 100% - 166px, ${sidebarWidth}px) 6px minmax(0, 1fr)` }}>
       <aside className="chat-sidebar" aria-hidden={sidebarCollapsed || undefined} inert={sidebarCollapsed}>
         {selectMode
           ? <div className="chat-select-header"><strong>选择对话</strong><button type="button" className="chat-icon-button" aria-label="退出多选" title="退出多选" onClick={exitSelectMode}>✕</button></div>
@@ -1747,7 +2038,7 @@ function ChatPanel(): ReactElement {
         </div>}
       </aside>
       <div className="chat-splitter" role="separator" aria-orientation="vertical" aria-label="调整对话侧栏宽度" hidden={sidebarCollapsed} onPointerDown={startSidebarResize} />
-      <div className="chat-main">
+      <div className={`chat-main${isEmptyChat ? ' is-empty' : ''}`}>
         <div className="chat-title-row" onContextMenu={(event) => { if (active) openMenu(event, active.id); }}>
           {!sidebarCollapsed && <button className="chat-icon-button" type="button" aria-label="收起对话侧栏" title="收起对话侧栏" onClick={toggleSidebarCollapsed}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
@@ -1756,6 +2047,7 @@ function ChatPanel(): ReactElement {
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></svg>
           </button>}
           <header className="panel-header"><span className="eyebrow">对话</span><h2>{active?.title ?? '新对话'}</h2></header>
+          <button type="button" className="chat-batch-action chat-collaboration-toggle" aria-expanded={collaborationOpen} aria-controls="chat-collaboration-hall" onClick={() => setCollaborationOpen((open) => !open)}>协作大厅</button>
           {active && <div className="chat-title-actions">
             <button className="chat-icon-button" type="button" title="跳转到消息" aria-label="跳转到消息" aria-expanded={jumpOpen} onClick={() => setJumpOpen((open) => !open)} disabled={!messages.some((m) => m.role === 'user')}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13" /></svg>
@@ -1765,6 +2057,7 @@ function ChatPanel(): ReactElement {
           </div>}
         </div>
         {deleteConfirm}
+        {collaborationOpen && <CollaborationHall key={active?.id} entries={collaborationEntries} />}
         {menu && <div className="chat-context-menu" ref={menuElementRef} style={{ left: menu.x, top: menu.y }}>
           <button type="button" onClick={() => { setMenu(null); togglePin(menu.id); }}>{conversations.find((conv) => conv.id === menu.id)?.pinnedAt !== undefined ? '取消置顶' : '置顶'}</button>
           <button type="button" onClick={() => { setMenu(null); rename(menu.id); }}>重命名</button>
@@ -1781,14 +2074,6 @@ function ChatPanel(): ReactElement {
         </div>}
         <div className="chat-log-wrap">
         <div className="chat-log" ref={logRef}>
-          {messages.length === 0 && !pending && <div className="chat-empty">
-            <HieroLogo />
-            <p className="chat-empty-hint">{sendKey === 'mod-enter' ? '输入问题开始对话。Ctrl/Cmd+Enter 发送，Enter 换行。' : '输入问题开始对话。Enter 发送，Shift+Enter 换行。'}</p>
-            <p className="chat-empty-capability">我可以读写工作区文件、运行命令、搜索网页，并协助规划与审查代码。</p>
-            <div className="chat-suggestions">
-              {(sharedPageUrls.length > 0 ? PAGE_SUGGESTIONS : CHAT_SUGGESTIONS).map((suggestion) => <button type="button" key={suggestion} className="chat-suggestion" onClick={() => { setDraft(suggestion); composerRef.current?.focus(); }}>{suggestion}</button>)}
-            </div>
-          </div>}
           {messages.map((message, index) => message.compactedMarker
             ? <div key={index} className="chat-compacted-divider" role="separator">已压缩之前的对话</div>
             : <ChatMessageView key={index} anchorIndex={index} role={message.role} content={message.content} images={message.images} files={message.files} steps={message.steps} segments={message.segments} usage={message.usage} model={message.model} status={message.status} trace={message.trace} completedAt={message.completedAt} onRewind={message.role === 'user' ? () => rewindConversation(index) : undefined} onFork={message.role === 'user' ? () => forkConversation(index) : undefined} onEditResend={message.role === 'user' ? (text) => editAndResend(index, text) : undefined} rewindDisabled={pending} />)}
@@ -1800,6 +2085,10 @@ function ChatPanel(): ReactElement {
         {folderError && <p className="chat-error">{folderError}</p>}
         {backgroundConversation && <p role="status">会话「{backgroundConversation.title}」正在后台运行；当前会话可独立启动任务。</p>}
         {run?.status === 'cancelling' && <p role="status">正在停止，等待后端确认…</p>}
+        {isEmptyChat && <div className="chat-welcome">
+          <HieroLogo />
+          <h3>今天想做点什么？</h3>
+        </div>}
         {sessionInfoOpen && active && <SessionInfoPanel
           usage={contextUsage[active.id]}
           compacting={compacting}
@@ -1864,34 +2153,45 @@ function ChatPanel(): ReactElement {
               </div>)}
               {imageError && <span className="chat-attachment-error">{imageError}</span>}
             </div>}
-            <textarea ref={composerRef} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} onPaste={onPaste} placeholder={pending ? '执行中：输入补充信息，将在下一步生效' : '发送消息给 Hiero……（可粘贴或拖入图片）'} />
+            <div className="chat-draft-zone">
+              <span className="chat-draft-caption" aria-hidden="true">{pending ? '补充信息' : '任务草稿'}</span>
+              <textarea ref={composerRef} aria-label="聊天草稿" rows={isEmptyChat ? 1 : 2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={onKeyDown} onPaste={onPaste} placeholder={pending ? '执行中：输入补充信息，将在下一步生效' : '交给 Hiero 什么任务？'} />
+            </div>
             <div className="chat-toolbar">
-              <input ref={fileInputRef} type="file" accept="image/*" multiple hidden onChange={(event) => { addImageFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
-              <button className="chat-attach-button" type="button" onClick={() => fileInputRef.current?.click()} disabled={pending || images.length >= MAX_CHAT_IMAGES} aria-label="添加图片" title="添加图片">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-              </button>
-              <details className="chat-tool-details" ref={permissionDetailsRef}>
-                <summary className="chat-pill chat-pill-summary" title="发送前选择权限模式"><span className="chat-pill-label">权限</span><span className="chat-pill-value">{options.permission}</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg></summary>
-                <div className="chat-tool-panel">
-                  <PermissionModePicker value={isPermissionLabel(options.permission) ? options.permission : '标准'} disabled={pending} onChange={(value) => setOption('permission', value)} />
-                </div>
-              </details>
-              <ChatOptionSelect label="模型" value={options.model} options={chatModelOptions(readStoredModelCatalog(), options.model)} disabled={pending} onChange={(value) => setOption('model', value)} />
-              <span className="chat-toolbar-spacer" />
-              <ContextUsageRing usage={activeId ? contextUsage[activeId] : undefined} open={sessionInfoOpen} onToggle={() => {
-                if (!sessionInfoOpen && activeId) requestContextUsage(activeId);
-                setSessionInfoOpen((open) => !open);
-              }} />
-              {pending
-                ? <button className="chat-send-round chat-stop-round" type="button" onClick={() => { if (run) cancel(run.requestId); }} disabled={run?.status === 'cancelling'} title="停止生成" aria-label="停止生成">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>
-                  </button>
-                : <button className="chat-send-round" type="button" onClick={submit} disabled={sendBlocked || (!draft.trim() && images.length === 0 && fileRefs.length === 0 && sharedPageUrls.length === 0)} title={sendBlocked ? '请等待运行或压缩结束' : !draft.trim() && images.length === 0 && fileRefs.length === 0 && sharedPageUrls.length === 0 ? '请先输入内容或添加图片' : '发送'} aria-label="发送">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
-                  </button>}
+              <div className="chat-toolbar-controls">
+                <input ref={fileInputRef} type="file" accept="image/*" multiple hidden onChange={(event) => { addImageFiles(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
+                <button className="chat-attach-button" type="button" onClick={() => fileInputRef.current?.click()} disabled={pending || images.length >= MAX_CHAT_IMAGES} aria-label="添加图片" title="添加图片（也可粘贴或拖入）">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m9 13 6-6a2.5 2.5 0 0 1 3.5 3.5l-8 8a4 4 0 0 1-5.7-5.7l8-8" /></svg>
+                </button>
+                {!pending && <ChatOptionSelect label="任务意图" value={draftIntent?.label ?? '不指定'} options={['不指定', ...COMPOSER_INTENTS.map(({ label }) => label)]} disabled={sendBlocked} onChange={changeDraftIntent} idleOption="不指定" />}
+                <details className="chat-tool-details" ref={permissionDetailsRef}>
+                  <summary className="chat-pill chat-pill-summary" title="发送前选择权限模式"><span className="chat-pill-label">权限</span><span className="chat-pill-value">{options.permission}</span><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg></summary>
+                  <div className="chat-tool-panel">
+                    <PermissionModePicker value={isPermissionLabel(options.permission) ? options.permission : '标准'} disabled={pending} onChange={(value) => setOption('permission', value)} />
+                  </div>
+                </details>
+                <ChatOptionSelect label="模型" value={options.model} options={chatModelOptions(readStoredModelCatalog(), options.model)} disabled={pending} onChange={(value) => setOption('model', value)} />
+              </div>
+              <div className="chat-toolbar-actions">
+                <ContextUsageRing usage={activeId ? contextUsage[activeId] : undefined} open={sessionInfoOpen} onToggle={() => {
+                  if (!sessionInfoOpen && activeId) requestContextUsage(activeId);
+                  setSessionInfoOpen((open) => !open);
+                }} />
+                {pending
+                  ? <button className="chat-send-round chat-stop-round" type="button" onClick={() => { if (run) cancel(run.requestId); }} disabled={run?.status === 'cancelling'} title="停止生成" aria-label="停止生成">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>
+                    </button>
+                  : <button className="chat-send-round" type="button" onClick={submit} disabled={sendBlocked || (!draft.trim() && images.length === 0 && fileRefs.length === 0 && sharedPageUrls.length === 0)} title={sendBlocked ? '请等待运行或压缩结束' : !draft.trim() && images.length === 0 && fileRefs.length === 0 && sharedPageUrls.length === 0 ? '请先输入内容或添加图片' : '发送'} aria-label="发送">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
+                    </button>}
+              </div>
             </div>
           </div>
-          <label className="chat-workspace-row"><span>工作区</span><input value={options.workspace} disabled={pending} placeholder="绝对路径" onChange={(event) => setOption('workspace', event.target.value)} /><button type="button" className="chat-folder-button" disabled={pending || folderPicking} onClick={() => { void pickWorkspaceFolder(); }} title="选择文件夹" aria-label="选择文件夹">…</button></label>
+          <div className="chat-workspace-row">
+            <span className="chat-workspace-caption" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"><path d="M3 7h7l2 2h9v10H3z" /></svg>工作区</span>
+            <input aria-label="工作区" value={options.workspace} disabled={pending} placeholder="绝对路径" onChange={(event) => setOption('workspace', event.target.value)} />
+            <button type="button" className="chat-folder-button" disabled={pending || folderPicking} onClick={() => { void pickWorkspaceFolder(); }} title="选择文件夹" aria-label="选择文件夹">…</button>
+          </div>
         </div>
       </div>
     </div>
@@ -1950,10 +2250,10 @@ function SessionInfoPanel({ usage, compacting, hasCompacted, canCompact, onCompa
   </div>;
 }
 
-function ChatOptionSelect({ label, value, options, disabled, onChange }: { label: string; value: string; options: string[]; disabled: boolean; onChange: (value: string) => void }): ReactElement {
-  return <label className="chat-pill">
-    <span className="chat-pill-label">{label}</span>
-    <span className="chat-pill-value">{value}</span>
+function ChatOptionSelect({ label, value, options, disabled, onChange, idleOption }: { label: string; value: string; options: string[]; disabled: boolean; onChange: (value: string) => void; idleOption?: string }): ReactElement {
+  return <label className={`chat-pill${idleOption === undefined ? ' chat-model-picker' : value === idleOption ? ' chat-intent-picker' : ' chat-intent-picker is-active'}`} title={idleOption === undefined ? value : '任务意图只编辑草稿，不更改权限'}>
+    {idleOption === undefined ? <span className="chat-pill-label">{label}</span> : <HieroLogo compact />}
+    <span className="chat-pill-value">{value === idleOption ? label : value}</span>
     <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
     <select className="chat-pill-select" aria-label={label} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>{options.map((option) => <option key={option}>{option}</option>)}</select>
   </label>;
@@ -2022,29 +2322,6 @@ function DebugConsole(): ReactElement {
 let openBufferFromPanel: ((kind: PanelKind) => void) | null = null;
 let openChatFromPanel: (() => void) | null = null;
 
-function BlankBuffer(): ReactElement {
-  const [command, setCommand] = useState('');
-  const [output, setOutput] = useState<string[]>([]);
-  const run = () => {
-    const kind = resolveCommand(command);
-    const text = command.trim();
-    if (kind && openBufferFromPanel) {
-      openBufferFromPanel(kind);
-      setOutput((current) => [...current, `> ${text.toUpperCase()} → 已打开 ${PANEL_TITLES[kind]}`]);
-    } else {
-      setOutput((current) => [...current, `> ${text} · 未知命令`]);
-    }
-    setCommand('');
-  };
-  return <section className="panel-content blank-panel"><PanelHeader eyebrow="命令入口" title="空缓存窗口" />  <form className="command-bar" onSubmit={(event) => { event.preventDefault(); if (command.trim()) run(); }}><span className="command-prompt">&gt;</span><input value={command} onChange={(event) => setCommand(event.target.value)} placeholder="输入命令：DBG / SET / FILES"  aria-label="缓存窗口命令" /></form><div className="console-output">{output.map((line, index) => <p key={index}>{line}</p>)}</div></section>;
-}
-
-
-/** True only inside Hiero's own desktop shell (electron/main.cjs), not other Electron hosts such as VS Code. */
-function isElectronShell(): boolean {
-  return typeof navigator !== 'undefined' && navigator.userAgent.includes('HieroDesktop/');
-}
-
 function normalizeBrowserUrl(input: string): string | null {
   const text = input.trim();
   if (!text) return null;
@@ -2064,9 +2341,6 @@ function BrowserBuffer({ api }: { api: { id: string } }): ReactElement {
   const [draft, setDraft] = useState(url);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const desktop = isElectronShell();
-  const browserAgentPaused = useChatStore((state) => state.browserAgentPaused);
-  const setBrowserAgentPaused = useChatStore((state) => state.setBrowserAgentPaused);
   const navigate = (raw: string) => {
     const next = normalizeBrowserUrl(raw);
     if (!next) {
@@ -2087,15 +2361,11 @@ function BrowserBuffer({ api }: { api: { id: string } }): ReactElement {
       <input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="输入链接，例如 example.com" aria-label="浏览器地址" />
       <button type="submit">前往</button>
       <button type="button" onClick={() => { useChatStore.getState().shareBrowserPage(url); if (openChatFromPanel) openChatFromPanel(); else openBufferFromPanel?.('chat'); }} disabled={!url}>分享给智能体</button>
-      {desktop && <button type="button" onClick={() => setBrowserAgentPaused(!browserAgentPaused)} aria-pressed={browserAgentPaused} title={browserAgentPaused ? '智能体已暂停，无法操作共享页面' : '暂停后智能体不能点击或输入'}>{browserAgentPaused ? '恢复智能体' : '暂停智能体'}</button>}
       {url && <a href={url} target="_blank" rel="noreferrer">外部打开</a>}
     </form>
     {error && <p className="browser-error">{error}</p>}
-    {desktop && <p className="browser-hint">{browserAgentPaused ? '智能体已暂停：可以浏览，但不能点击或输入。' : '桌面版：智能体可用 shared 模式操作此页面，并与你共享登录状态。'}</p>}
     {url
-      ? (desktop
-        ? <webview key={reloadKey} className="browser-frame" src={url} />
-        : <iframe key={reloadKey} className="browser-frame" src={url} title={url} sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" />)
+      ? <iframe key={reloadKey} className="browser-frame" src={url} title={url} sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" />
       : <div className="empty-state">输入链接后在此打开页面<br /><span>部分网站禁止嵌入，可点击"外部打开"</span></div>}
   </section>;
 }
@@ -2172,39 +2442,6 @@ function AskUserModal(): ReactElement | null {
   if (!current) return null;
 
   return <AskUserDialog key={current.ask_id} request={current} onRespond={respond} />;
-}
-
-interface UpdateStatus {
-  ok: boolean;
-  current_version: string;
-  latest_version?: string;
-  update_available: boolean;
-  message?: string;
-}
-
-/** Shows a banner when the remote has a newer version tag. The check runs on connect, so a broadcast sent before the socket opened is not missed. */
-function UpdateBanner(): ReactElement | null {
-  const [status, setStatus] = useState<UpdateStatus | null>(null);
-  const [dismissed, setDismissed] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    const socket = new WebSocket(RUNTIME_WS_URL);
-    socket.onopen = () => socket.send(JSON.stringify({ type: 'update_check' }));
-    socket.onmessage = (event) => {
-      let message: RuntimeMessage;
-      try { message = JSON.parse(String(event.data)) as RuntimeMessage; } catch { return; }
-      if (!active || message.type !== 'UPDATE_STATUS' || !message.payload) return;
-      setStatus(message.payload as unknown as UpdateStatus);
-    };
-    return () => { active = false; socket.close(); };
-  }, []);
-
-  if (dismissed || !status?.update_available) return null;
-  return <div className="update-banner" role="status">
-    发现新版本 v{status.latest_version}（当前 v{status.current_version}）。请在项目目录执行 <code>git pull</code> 后运行 <code>npm install</code> 并重启。
-    <button type="button" className="ghost-button" onClick={() => setDismissed(true)}>关闭</button>
-  </div>;
 }
 
 /** Listens for APPROVAL_REQUIRED on a persistent socket and answers with approval_response. */
@@ -2312,6 +2549,13 @@ function RollbackButton(): ReactElement {
 
 
 const LazySchedulesPanel = lazy(() => import('./schedules-panel').then((module) => ({ default: module.SchedulesPanel })));
+const LazyTaskHistoryPanel = lazy(() => import('./task-history-panel').then((module) => ({ default: module.TaskHistoryPanel })));
+const LazyKnowledgePanel = lazy(() => import('./knowledge-panel').then((module) => ({ default: module.KnowledgePanel })));
+const LazyOrganizationCheckPanel = lazy(() => import('./organization-check-panel').then((module) => ({ default: module.OrganizationCheckPanel })));
+function KnowledgePanelHost() {
+  const model = useChatStore((state) => state.options.model);
+  return <Suspense fallback={null}><LazyKnowledgePanel wsUrl={RUNTIME_WS_URL} model={model} /></Suspense>;
+}
 function UsagePanelHost(): ReactElement {
   const conversations = useChatStore((state) => state.conversations);
   return <UsagePanel conversations={conversations} />;
@@ -2344,7 +2588,19 @@ function MemoryPanelHost(): ReactElement {
   return <MemoryBuffer workspaceRoot={workspaceRoot} />;
 }
 
-const panelComponents = { chat: ChatPanel, debug: DebugConsole, settings: SettingsBuffer, schedules: () => <Suspense fallback={null}><LazySchedulesPanel wsUrl={RUNTIME_WS_URL} /></Suspense>, browser: BrowserBuffer, terminal: TerminalPanelHost, files: FileManagerPanelHost, skills: SkillsBuffer, memory: MemoryPanelHost, docs: DocsCenter, diff: DiffPanel, git: GitPanelHost, usage: UsagePanelHost, process: ProcessPanel, blank: BlankBuffer };
+function applySavedDefaultModel(model: string): void {
+  const chat = useChatStore.getState();
+  if (chat.options.model === readStoredDefaultModel()) chat.setOption('model', model);
+}
+
+const panelComponents = {
+  chat: ChatPanel, debug: DebugConsole, settings: () => <SettingsBuffer onDefaultModelSaved={applySavedDefaultModel} />, schedules: () => <Suspense fallback={null}><LazySchedulesPanel wsUrl={RUNTIME_WS_URL} /></Suspense>, browser: BrowserBuffer, terminal: TerminalPanelHost, files: FileManagerPanelHost, skills: SkillsBuffer, memory: MemoryPanelHost, docs: DocsCenter, diff: DiffPanel, git: GitPanelHost, usage: UsagePanelHost, process: ProcessPanel,
+  'task-history': () => <Suspense fallback={null}><LazyTaskHistoryPanel wsUrl={RUNTIME_WS_URL} /></Suspense>,
+  knowledge: KnowledgePanelHost,
+  'organization-check': () => <Suspense fallback={null}><LazyOrganizationCheckPanel wsUrl={RUNTIME_WS_URL} /></Suspense>,
+  // Let Dockview restore legacy layouts before loadLayout discards their old buffer panels.
+  blank: () => null,
+};
 
 function GroupHeaderActions({ api, containerApi, group }: IDockviewHeaderActionsProps): ReactElement {
   const [maximized, setMaximized] = useState(() => api.isMaximized());
@@ -2394,16 +2650,6 @@ function addBufferPanel(api: DockviewApi, id: string, kind: PanelKind): void {
   const x = Math.max(0, Math.min(160 + offset, areaWidth - size.width - 8));
   const y = Math.max(0, Math.min(120 + offset, areaHeight - size.height - 8));
   api.addFloatingGroup(panel, { x, y, ...size });
-}
-
-function CommandBar({ onRun }: { onRun: (kind: PanelKind) => void }): ReactElement {
-  const [value, setValue] = useState('');
-  const submit = () => {
-    const kind = resolveCommand(value);
-    if (kind) onRun(kind);
-    setValue('');
-  };
-  return <form className="command-bar" onSubmit={(event) => { event.preventDefault(); submit(); }}><span className="command-prompt">&gt;</span><input value={value} onChange={(event) => setValue(event.target.value)} placeholder="输入命令：DBG / SET / FILES" aria-label="命令输入" /></form>;
 }
 
 function App(): ReactElement {
@@ -2508,9 +2754,6 @@ function App(): ReactElement {
       case 'focusChatInput':
         document.querySelector<HTMLTextAreaElement>('.chat-main textarea')?.focus();
         return;
-      case 'focusCommand':
-        document.querySelector<HTMLInputElement>('.command-bar input')?.focus();
-        return;
       case 'toggleMenu':
         toggleMenu();
         return;
@@ -2527,11 +2770,6 @@ function App(): ReactElement {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.ctrlKey && event.code === 'Space') {
-        event.preventDefault();
-        if (api) openBuffer('blank');
-        return;
-      }
       const action = shortcutFromEvent(event);
       if (!action) return;
       event.preventDefault();
@@ -2539,7 +2777,7 @@ function App(): ReactElement {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [api]);
+  }, []);
 
   // Suppress removal bookkeeping while the layout is rebuilt.
   const loadingRef = useRef(false);
@@ -2553,10 +2791,16 @@ function App(): ReactElement {
       try { target.fromJSON(layout as Parameters<DockviewApi['fromJSON']>[0]); restored = true; } catch { target.clear(); }
     }
     if (!restored) buildDefaultLayout(target);
-    target.panels.filter((panel) => panel.id.startsWith('buffer-')).forEach((panel) => target.removePanel(panel));
+    let removedLegacyPanel = false;
+    for (const panel of target.panels.slice()) {
+      const retired = panel.view.contentComponent === 'blank';
+      if (retired || panel.id.startsWith('buffer-')) target.removePanel(panel);
+      if (retired) removedLegacyPanel = true;
+    }
     useWorkspaceStore.getState().buffers
       .filter((buffer) => buffer.workspaceId === workspaceId)
       .forEach((buffer) => addBufferPanel(target, buffer.id, buffer.kind));
+    if (removedLegacyPanel) setSerializedLayout(target.toJSON());
     loadingRef.current = false;
   };
 
@@ -2632,7 +2876,6 @@ function App(): ReactElement {
   return <main className="app-shell">
     <ApprovalModal />
     <AskUserModal />
-    <UpdateBanner />
     <button type="button" className={`menu-toggle ${menuOpen ? 'open' : ''}`} aria-expanded={menuOpen} onClick={toggleMenu}>{menuOpen ? '收起菜单' : '菜单'}</button>
     <header className={`topbar ${menuOpen ? 'open' : 'collapsed'}`} onPointerEnter={keepMenuOpen} onPointerLeave={scheduleHideMenu} aria-hidden={!menuOpen}>
       <div className="brand"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /><span>HIERO</span></div>
@@ -2663,11 +2906,10 @@ function App(): ReactElement {
       </div>
     </div>
     <footer className="buffer-bar">
-      <CommandBar onRun={openBuffer} />
-      <div className="buffer-list" aria-label="已打开的缓存窗口">
+      <div className="buffer-list" aria-label="已打开的浮动窗口">
         {activeBuffers.map((buffer) => <span key={buffer.id} className="buffer-chip"><button type="button" onClick={() => focusBuffer(buffer.id)}>{PANEL_TITLES[buffer.kind]}</button><button type="button" className="buffer-close" onClick={() => closeBuffer(buffer.id)} aria-label={`关闭 ${PANEL_TITLES[buffer.kind]}`}>×</button></span>)}
       </div>
-      {activeBuffers.length > 0 && <button type="button" className="buffer-clear" onClick={onClearBuffers}>清空缓存窗口</button>}
+      {activeBuffers.length > 0 && <button type="button" className="buffer-clear" onClick={onClearBuffers}>关闭全部浮动窗口</button>}
       <SystemStatus />
     </footer>
   </main>;

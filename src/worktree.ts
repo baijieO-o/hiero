@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { instanceKey } from './instance-data.js';
 
 const run = promisify(execFile);
 
@@ -20,6 +21,16 @@ export function worktreeSlug(conversationId: string): string {
   return conversationId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'chat';
 }
 
+function conversationWorktree(root: string, conversationId: string) {
+  const slug = worktreeSlug(conversationId);
+  const instance = instanceKey();
+  return {
+    slug,
+    path: join(root, '.hiero', 'worktrees', instance, slug),
+    branch: `hiero/instances/${instance}/chat/${slug}`,
+  };
+}
+
 async function git(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await run('git', args, { cwd, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
   return stdout.trim();
@@ -31,8 +42,7 @@ export async function isGitRepo(root: string): Promise<boolean> {
 }
 
 /**
- * Returns the directory a conversation should work in. Creates `<root>/.hiero/worktrees/<id>` on a
- * branch `hiero/<id>` the first time, and reuses it afterwards. Non-git folders follow `policy`.
+ * Creates or reuses this instance's worktree for the conversation. Non-git folders follow `policy`.
  */
 export async function ensureConversationWorktree(root: string, conversationId: string, policy: NonGitPolicy): Promise<WorktreeInfo> {
   if (!(await isGitRepo(root))) {
@@ -42,18 +52,14 @@ export async function ensureConversationWorktree(root: string, conversationId: s
       return { path: root, isolated: false };
     }
   }
-  const slug = worktreeSlug(conversationId);
-  const path = join(root, '.hiero', 'worktrees', slug);
-  const branch = `hiero/${slug}`;
+  const { path, branch } = conversationWorktree(root, conversationId);
   if (existsSync(path)) return { path, isolated: true, branch };
-  mkdirSync(join(root, '.hiero', 'worktrees'), { recursive: true });
   // Start from HEAD; on a repo without commits there is nothing to branch from, so fall back to the original folder.
   const hasHead = await git(root, ['rev-parse', '--verify', 'HEAD']).then(() => true, () => false);
   if (!hasHead) return { path: root, isolated: false };
-  await git(root, ['worktree', 'add', '-b', branch, path, 'HEAD']).catch(async () => {
-    // The branch may survive from an earlier run whose folder was removed; reuse it instead.
-    await git(root, ['worktree', 'add', path, branch]);
-  });
+  mkdirSync(dirname(path), { recursive: true });
+  const existing = await git(root, ['branch', '--list', branch]);
+  await git(root, existing ? ['worktree', 'add', path, branch] : ['worktree', 'add', '-b', branch, path, 'HEAD']);
   return { path, isolated: true, branch };
 }
 
@@ -72,9 +78,7 @@ export type MergeOutcome =
  * worktree is committed first. A conflicting merge is aborted, so the main folder is left unchanged.
  */
 export async function mergeConversationWorktree(root: string, conversationId: string): Promise<MergeOutcome> {
-  const slug = worktreeSlug(conversationId);
-  const path = join(root, '.hiero', 'worktrees', slug);
-  const branch = `hiero/${slug}`;
+  const { slug, path, branch } = conversationWorktree(root, conversationId);
   if (!existsSync(path)) throw new Error(`No worktree for conversation ${slug}.`);
   if (await hasUncommittedChanges(path)) {
     await git(path, ['add', '-A']);
@@ -98,10 +102,9 @@ export async function mergeConversationWorktree(root: string, conversationId: st
  * unless `force` is set, so the caller can ask the user first.
  */
 export async function removeConversationWorktree(root: string, conversationId: string, force = false): Promise<void> {
-  const slug = worktreeSlug(conversationId);
-  const path = join(root, '.hiero', 'worktrees', slug);
+  const { slug, path, branch } = conversationWorktree(root, conversationId);
   if (!existsSync(path)) return;
   if (!force && (await hasUncommittedChanges(path))) throw new Error(`Worktree ${slug} has uncommitted changes.`);
   await git(root, ['worktree', 'remove', '--force', path]);
-  await git(root, ['branch', '-D', `hiero/${slug}`]).catch(() => undefined);
+  await git(root, ['branch', '-D', branch]);
 }

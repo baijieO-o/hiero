@@ -41,9 +41,9 @@ test('a DAG plan runs dependencies first and passes their output to dependents',
       },
     } as unknown as AgentExecutor;
     const machine = new AgentStateMachine();
-    const workflow = new AgentWorkflow(machine, executor, undefined, undefined, { useDagPlan: true, verify: async () => ({ verified: true, checks: [] }) });
+    const workflow = new AgentWorkflow(machine, executor, undefined, undefined, { useDagPlan: true });
     const outcome = await workflow.run(task(workspace), 'goal') as WorkflowOutcome;
-    assert.equal(outcome.verification.verified, true);
+    assert.equal(outcome.verification.verified, null);
     assert.equal(goals.length, 3);
     assert.equal(goals[2], 'combine\n\nResults of prerequisite tasks:\na: A-out\nb: B-out');
     assert.equal(outcome.response.content, 'C-out');

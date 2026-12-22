@@ -1,7 +1,7 @@
 import { error } from './contracts.js';
 import type { ModelMessage, ModelProtocol, ModelProviderConfig, ModelRequest, ModelResponse, ModelToolCall, ModelTransport, ModelUsage } from './model-gateway.js';
 import { OpenAICompatibleTransport } from './model-gateway.js';
-import { normalizeEndpoint } from './llm-env.js';
+import { resolveModelEndpoint, type ModelEndpointMode } from './model-endpoint.js';
 import type { ModelParams } from './config.js';
 
 /** Wire-format adapters for non-OpenAI protocols. Each maps the internal OpenAI-style message model to one provider API. */
@@ -279,7 +279,7 @@ export function parseGeminiResponse(payload: unknown, model: string, token: stri
 
 /** Gemini generateContent API (POST {base}/v1beta/models/{model}:generateContent, x-goog-api-key auth). */
 export class GeminiGenerateContentTransport implements ModelTransport {
-  public constructor(private readonly baseUrl: string, private readonly options: ProtocolFetchOptions = {}) {}
+  public constructor(private readonly baseUrl: string, private readonly options: ProtocolFetchOptions = {}, private readonly endpointMode: ModelEndpointMode = 'base') {}
 
   public async complete(request: ModelRequest, token: string): Promise<ModelResponse> {
     if (!this.baseUrl) throw error('MOD-002', 'blocker', 'Model endpoint is not configured.', 'Set the provider endpoint before starting the runtime.');
@@ -299,8 +299,7 @@ export class GeminiGenerateContentTransport implements ModelTransport {
       ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
     };
     const onDelta = request.onDelta;
-    const action = onDelta ? 'streamGenerateContent?alt=sse' : 'generateContent';
-    const url = `${this.baseUrl}/models/${encodeURIComponent(model)}:${action}`;
+    const url = resolveModelEndpoint(this.baseUrl, 'gemini', this.endpointMode, { model, stream: onDelta !== undefined });
     const headers: Record<string, string> = token ? { 'x-goog-api-key': token } : {};
     return await sendRequest(url, headers, body, request, this.options.timeoutMs ?? 120_000, async (response, onChunk) => {
       if (!onDelta || !isEventStream(response) || !response.body) return parseGeminiResponse(await response.json(), model, token);
@@ -335,9 +334,7 @@ async function readGeminiStream(body: ReadableStream<Uint8Array>, onDelta: (text
 
 /** Accepts a bare base URL or a versioned one and returns the base that ends in /v1beta (or the given version). */
 export function normalizeGeminiEndpoint(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  return /\/v1(beta|alpha)?$/.test(trimmed) ? trimmed : `${trimmed}/v1beta`;
+  return resolveModelEndpoint(raw, 'gemini', 'base');
 }
 
 /** Converts internal messages to Responses API input items (function calls and outputs are separate items). */
@@ -471,43 +468,35 @@ async function readResponsesStream(body: ReadableStream<Uint8Array>, onDelta: (t
 
 
 /** Builds the transport for a provider's configured protocol. */
-export function transportForProtocol(config: Pick<ModelProviderConfig, 'endpoint' | 'protocol'>, maxTokens: number | undefined, paramsFor: (model: string | undefined) => ModelParams): ModelTransport {
+export function transportForProtocol(config: Pick<ModelProviderConfig, 'endpoint' | 'protocol'> & { endpointMode?: ModelEndpointMode }, maxTokens: number | undefined, paramsFor: (model: string | undefined) => ModelParams): ModelTransport {
   const options: ProtocolFetchOptions = { ...(maxTokens ? { maxTokens } : {}), paramsFor };
+  const endpointMode = config.endpointMode ?? 'base';
+  const endpoint = resolveModelEndpoint(config.endpoint, config.protocol, endpointMode);
   switch (config.protocol) {
     case 'anthropic':
-      return new AnthropicMessagesTransport(normalizeAnthropicEndpoint(config.endpoint), options);
+      return new AnthropicMessagesTransport(endpoint, options);
     case 'gemini':
-      return new GeminiGenerateContentTransport(normalizeGeminiEndpoint(config.endpoint), options);
+      return new GeminiGenerateContentTransport(endpoint, options, endpointMode);
     case 'openai-responses':
-      return new OpenAIResponsesTransport(normalizeResponsesEndpoint(config.endpoint), options);
+      return new OpenAIResponsesTransport(endpoint, options);
     case 'openai':
-      return new OpenAICompatibleTransport(normalizeEndpoint(config.endpoint), undefined, maxTokens, paramsFor);
+      return new OpenAICompatibleTransport(endpoint, undefined, maxTokens, paramsFor);
   }
 }
 
 /** Normalizes a base URL to the request path that the given protocol uses. */
 export function normalizeEndpointForProtocol(raw: string, protocol: ModelProtocol): string {
-  switch (protocol) {
-    case 'anthropic': return normalizeAnthropicEndpoint(raw);
-    case 'gemini': return normalizeGeminiEndpoint(raw);
-    case 'openai-responses': return normalizeResponsesEndpoint(raw);
-    case 'openai': return normalizeEndpoint(raw);
-  }
+  return resolveModelEndpoint(raw, protocol, 'base');
 }
 
 /** Accepts a bare base URL, a /v1 base, or a full /responses URL and returns the responses endpoint. */
 export function normalizeResponsesEndpoint(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  if (trimmed.endsWith('/responses')) return trimmed;
-  return `${trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`}/responses`;
+  return resolveModelEndpoint(raw, 'openai-responses', 'base');
 }
 
 /** Accepts a bare base URL or a full /v1/messages URL and returns the messages endpoint. */
 export function normalizeAnthropicEndpoint(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  return trimmed.endsWith('/messages') ? trimmed : `${trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`}/messages`;
+  return resolveModelEndpoint(raw, 'anthropic', 'base');
 }
 
 /** Anthropic Messages API (POST {base}/v1/messages, x-api-key auth). */

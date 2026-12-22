@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { instanceKey } from './instance-data.js';
 
 const run = promisify(execFile);
 
@@ -39,7 +40,6 @@ export async function canBranchFrom(root: string): Promise<boolean> {
   return git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']).then(() => true, () => false);
 }
 
-/** Keeps branch and folder names to safe characters so ids cannot escape `.hiero/branches`. */
 /**
  * Wraps an approver so only one request is outstanding at a time. Candidates run in parallel,
  * but the operator should see one approval prompt at a time, in arrival order.
@@ -76,18 +76,21 @@ export async function runBranchRetry(options: BranchRetryOptions): Promise<Branc
   const { root, width, attempt } = options;
   if (width < 1) throw new Error('Branch width must be at least 1.');
   const round = branchSlug(options.roundId);
-  const folder = join(root, '.hiero', 'branches');
+  const instance = instanceKey();
+  const folder = join(root, '.hiero', 'branches', instance);
   mkdirSync(folder, { recursive: true });
 
   const candidates = Array.from({ length: width }, (_, index) => ({
     index,
-    branch: `hiero/branch-${round}-${index}`,
+    branch: `hiero/instances/${instance}/retry/${round}-${index}`,
     path: join(folder, `${round}-${index}`),
+    created: false,
   }));
 
   const attempts = await Promise.all(candidates.map(async (candidate) => {
     try {
       await git(root, ['worktree', 'add', '-b', candidate.branch, candidate.path, 'HEAD']);
+      candidate.created = true;
       const result = await attempt(candidate.path, candidate.index);
       return { index: candidate.index, branch: candidate.branch, attempt: result };
     } catch (cause) {
@@ -108,8 +111,13 @@ export async function runBranchRetry(options: BranchRetryOptions): Promise<Branc
   }
 
   for (const candidate of candidates) {
-    if (existsSync(candidate.path)) await git(root, ['worktree', 'remove', '--force', candidate.path]).catch(() => undefined);
-    await git(root, ['branch', '-D', candidate.branch]).catch(() => undefined);
+    if (!candidate.created) continue;
+    try {
+      await git(root, ['worktree', 'remove', '--force', candidate.path]);
+      await git(root, ['branch', '-D', candidate.branch]);
+    } catch (error) {
+      process.emitWarning(`Could not clean up retry candidate ${candidate.branch}: ${error}`);
+    }
   }
   return { ...(merged ? { winner: merged } : {}), attempts };
 }

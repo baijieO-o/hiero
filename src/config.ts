@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { instanceDataDir } from './instance-data.js';
 
 export interface ModelParams {
   temperature?: number;
@@ -9,6 +9,7 @@ export interface ModelParams {
 }
 
 export interface HieroConfig {
+  chat?: { name: string };
   models: {
     defaults: ModelParams;
     overrides: Record<string, ModelParams>;
@@ -58,6 +59,13 @@ export function parseConfigLayer(text: string): Partial<HieroConfig> {
   }
   if (!isRecord(raw)) return {};
   const result: Partial<HieroConfig> = {};
+  if (isRecord(raw.chat) && typeof raw.chat.name === 'string') {
+    const name = raw.chat.name.trim();
+    if (name && name.length <= 80 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(name)) result.chat = { name };
+    else console.warn('[hiero] Ignoring chat.name: expected a single-line name of at most 80 characters.');
+  } else if ('chat' in raw) {
+    console.warn('[hiero] Ignoring chat configuration: expected an object with a name string.');
+  }
   if (isRecord(raw.models)) {
     const overrides: Record<string, ModelParams> = {};
     if (isRecord(raw.models.overrides)) {
@@ -84,6 +92,7 @@ export function mergeConfig(layers: Array<Partial<HieroConfig>>): HieroConfig {
       }
     }
     if (layer.logging) merged.logging = { ...merged.logging, ...layer.logging };
+    if (layer.chat) merged.chat = { ...layer.chat };
   }
   return merged;
 }
@@ -94,8 +103,8 @@ export function paramsForModel(config: HieroConfig, model: string | undefined): 
   return { ...config.models.defaults, ...override };
 }
 
-export function userConfigPath(home = homedir()): string {
-  return join(home, '.hiero', 'config.json');
+export function userConfigPath(home?: string): string {
+  return join(home === undefined ? instanceDataDir() : join(home, '.hiero'), 'config.json');
 }
 
 export function workspaceConfigPath(workspace: string): string {

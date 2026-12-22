@@ -44,6 +44,10 @@ export class AgentStateMachine {
     if (this.current === AgentState.Verify && to === AgentState.Plan && !verified) {
       throw error('ORG-002', 'blocker', 'Verification is required before starting the next plan.', 'Provide a successful verification result.');
     }
+    return this.recordTransition(to);
+  }
+
+  private recordTransition(to: AgentState): StateTransition {
     const transition = { from: this.current, to, at: new Date().toISOString() };
     this.current = to;
     this.history.push(transition);
@@ -51,15 +55,14 @@ export class AgentStateMachine {
   }
 
   /**
-   * Prepares the machine for a new task. A task that ended in Verify passed verification, so the
-   * machine may move to Plan; a task that ended in Handoff resumes from Plan. Other states are mid-task.
+   * Starts a separate task after a terminal phase. This is not approval to replan the previous task.
    */
   public beginTask(): StateTransition | undefined {
     if (this.current === AgentState.Plan) return undefined;
     if (!TERMINAL_STATES.includes(this.current)) {
       throw error('ORG-003', 'blocker', `Cannot start a task while in ${this.current}.`, 'Wait for the current task to reach Verify or Handoff.');
     }
-    return this.transition(AgentState.Plan, this.current === AgentState.Verify);
+    return this.recordTransition(AgentState.Plan);
   }
 
   public assertHealthy(): void {

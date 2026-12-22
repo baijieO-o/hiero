@@ -1,6 +1,7 @@
 import { mkdir, readFile, appendFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ChatTraceEvent } from './chat-trace.js';
+import { instanceWorkspaceDataDir } from './instance-data.js';
 
 const TRACE_FILE = 'traces.jsonl';
 export const TRACE_HISTORY_LIMIT = 50;
@@ -12,14 +13,14 @@ export interface StoredChatTrace {
 }
 
 function tracePath(workspacePath: string): string {
-  return join(workspacePath, '.hiero', TRACE_FILE);
+  return join(instanceWorkspaceDataDir(workspacePath), TRACE_FILE);
 }
 
-/** Appends one finished request's timeline to the workspace's `.hiero/traces.jsonl`. */
+/** Appends a finished request's timeline to the instance's workspace history. */
 export async function appendChatTrace(workspacePath: string, requestId: string, events: ChatTraceEvent[]): Promise<void> {
   if (events.length === 0) return;
   const path = tracePath(workspacePath);
-  await mkdir(join(path, '..'), { recursive: true });
+  await mkdir(dirname(path), { recursive: true });
   const record: StoredChatTrace = { request_id: requestId, saved_at: new Date().toISOString(), events };
   await appendFile(path, JSON.stringify(record) + '\n', 'utf8');
 }

@@ -115,12 +115,15 @@ test('canDelegate enforces both the per-turn and the per-chat sub-agent caps', (
   assert.equal(canDelegate(limits, 1, 1), true);
   assert.equal(canDelegate(limits, 2, 2), false, 'per-turn cap reached');
   assert.equal(canDelegate(limits, 0, 3), false, 'per-chat cap reached even with a fresh turn');
+  assert.equal(canDelegate({ maxConcurrent: -1, maxPerChat: 3 }, 2, 3), false);
+  assert.equal(canDelegate({ maxConcurrent: 2, maxPerChat: -1 }, 2, 100), false);
+  assert.equal(canDelegate(normalizeSubagentSettings(undefined), 100, 200), true);
 });
 
 test('normalizeSubagentSettings applies defaults and clamps out-of-range values', () => {
-  assert.deepEqual(normalizeSubagentSettings(undefined), { enabled: true, maxTurns: 4, resultLimit: 4000, maxConcurrent: 2, maxPerChat: 6 });
+  assert.deepEqual(normalizeSubagentSettings(undefined), { enabled: true, maxTurns: 4, resultLimit: 4000, maxConcurrent: -1, maxPerChat: -1 });
   assert.deepEqual(normalizeSubagentSettings({ enabled: false, maxTurns: 99, resultLimit: 1, maxConcurrent: 0, maxPerChat: 99 }), { enabled: false, maxTurns: 10, resultLimit: 500, maxConcurrent: 1, maxPerChat: 20 });
-  assert.deepEqual(normalizeSubagentSettings({ maxTurns: 0, resultLimit: 1_000_000 }), { enabled: true, maxTurns: 1, resultLimit: 20_000, maxConcurrent: 2, maxPerChat: 6 });
+  assert.deepEqual(normalizeSubagentSettings({ maxTurns: 0, resultLimit: 1_000_000, maxConcurrent: -1, maxPerChat: '-1' }), { enabled: true, maxTurns: 1, resultLimit: 20_000, maxConcurrent: -1, maxPerChat: -1 });
   assert.deepEqual(normalizeSubagentSettings({ max_turns: '6', result_limit: 'nope', max_concurrent: '4', max_per_chat: 3 }), { enabled: true, maxTurns: 6, resultLimit: 4000, maxConcurrent: 4, maxPerChat: 3 });
 });
 

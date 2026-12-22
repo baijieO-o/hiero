@@ -1,187 +1,139 @@
-# Hiero
+# Hiero Zero · 零号
 
-Hiero 是一个个人自用、开源的 Agent 工作台。它用显式状态机驱动任务执行，用确定性的工具网关记录证据，并通过 WebSocket 把状态实时同步到网页界面。当前定位是**可验证的 Agent 编排骨架**，还不是生产级自主编码代理。
+> **你的下一个专用 Agent，不必从零开始。**
 
-完整功能说明见 [docs/FEATURES.md](docs/FEATURES.md)，架构见 [ARCHITECTURE.md](ARCHITECTURE.md)，二次开发（添加工具、扩展点）见 [docs/DEVELOPING.md](docs/DEVELOPING.md)。
+**本地运行 · Windows 工作台 · 可复制母本**
 
-## 功能特性
+零号把模型接入、工具、权限、记忆和网页工作台先搭好。**母本用来派生，副本用来改造和使用。** 你决定新助手懂什么、能做什么、做到哪一步才算完成。
 
-- **显式状态机与可验证执行**：任务按 `Plan → Exec → Verify` 推进，支持 Handoff（交接）与 Rewind（回滚）。`cmd:` 验收标准在 Docker 沙箱中执行，退出码为 0 才算通过。
-- **断点恢复**：每次工具调用完成后写入检查点，任务中断后重跑时，已完成的调用直接从证据重放，不会重复执行。
-- **DAG 任务编排**：Planner 可输出依赖图，无依赖的任务并行执行；解析或校验失败时自动回退为线性计划。
-- **上下文管理**：超过阈值时把较早历史压缩为摘要，保留最近 6 条原文；聊天中可用 `/compact` 手动压缩。
-- **人工审批（HITL）**：通过 `HIERO_HITL_TOOLS` 指定的工具在每次调用前暂停，等待你确认。
-- **精确编辑与回滚**：`edit_file` 做唯一匹配的字符串替换；写入前保存快照（持久化到 `~/.hiero/write-snapshots.json`），并能检测人工修改。
-- **代码符号搜索**：只读的 `symbol_search` 基于正则扫描 TypeScript、JavaScript、Python 的符号定义。
-- **安全边界**：模型网关支持令牌池与 fallback；`strict` / `standard` / `auto` 三种权限模式；终端命令在禁网、只读根文件系统的 Docker 容器中执行，Docker 不可用时失败关闭。定时任务单次执行有 150 秒墙钟上限，超时标记为失败。
+**[启动工作台](#快速开始)** · **[做第一个助手](#做第一个助手手册问答员)** · [选择数据位置](#零号实例的数据边界) · [开发与扩展](#开发与扩展)
 
-## 环境要求
-
-- Node.js 22 或更高版本
-- npm
-- Docker（终端命令与 `cmd:` 验收需要；未安装时这些功能会失败关闭）
-- 一个兼容 OpenAI Chat Completions 的模型服务（云端服务、Ollama 或 vLLM），并且模型支持 function calling
-
-> 本项目主要在 Windows + PowerShell 下开发和使用，命令示例以 PowerShell 为准。
-
-## 安装
-
-```powershell
-git clone https://github.com/baijieO-o/hiero.git
-Set-Location hiero
-npm install
-Set-Location frontend
-npm install
-```
-
-### 检查与更新版本
-
-启动后，界面顶部会在发现 GitHub 仓库有新版本标签时显示提示；也可以在「设置 → 版本更新」中手动点击「检查更新」。
-
-- 检查方式：通过 `git ls-remote --tags` 读取远程 `v*` 标签，需要本机安装 git。
-- 仅提示，不会自动修改代码。更新时在项目目录执行：
-
-```powershell
-git pull
-npm install
-npm run build
-```
-
-- 设置环境变量 `HIERO_UPDATE_CHECK=0` 可关闭启动时的自动检查。
+---
 
 ## 快速开始
 
-1. 配置模型（见下方[配置](#配置)）。
-2. 启动后端和前端：
+在 **Windows** 上准备 **Node.js 22+** 和 **npm**，然后在零号目录运行：
 
-   ```powershell
-   . .\hiero-llm.local.ps1
-   npm start
-   ```
+```powershell
+.\start.bat
+```
 
-   后端默认监听 `ws://localhost:8080`。
+| 检查点 | 你应该看到什么 |
+| --- | --- |
+| **工作台已启动** | 终端打印 `Hiero UI: http://127.0.0.1:5173`（默认），浏览器打开工作台。此时不必配置模型。 |
+| **模型已连通** | 在「设置 → 模型与网关」保存服务地址、模型 ID 和所需令牌后，发送消息能收到回复。 |
 
-3. 另开一个终端启动前端开发服务器：
+启动窗口用上下刻线衬托 `HIERO ZERO` 矢量线框字标，支持颜色的交互终端用紫色显示字标。四段刻度显示实际启动阶段，不估算剩余时间。交互终端在构建等待期间显示转轮，重定向到文件或在 CI 中只输出静态日志；构建警告和错误仍会显示。脚本缺少依赖时按锁文件安装，首次安装需要软件源或完整 npm 缓存。只启动服务用 `.\start.bat --no-open`；停止时按 **Ctrl+C**。
 
-   ```powershell
-   Set-Location frontend
-   npm run dev
-   ```
+模型可接入兼容的云端服务，也可使用 Ollama、vLLM 等本机服务。工具调用需要模型支持；终端命令和 `cmd:` 验收需要 Docker，Docker 不可用时不会退回宿主机执行。
 
-   然后在浏览器打开 `http://localhost:5173`。
+## 做第一个助手：手册问答员
 
-Windows 用户也可以双击仓库根目录的 `launch-hiero.bat`，它会同时启动后端和前端。启动前请确认本地配置已正确设置。
+做一个能回答「手册怎么说」，也能让人核对原文的助手。不需要改代码：
+
+1. **复制。** [建立干净副本](#从零号建立干净副本)，启动并单独配置模型。
+2. **导入。** 在「资源 → 知识库」导入一份 UTF-8 的 `.md` 或 `.txt` 手册。可以用一份虚构手册，写上「访客需在前台登记后领取临时通行证」。
+3. **提问。** 在「仅用知识库问答」选择「用我填的关键词」，填入「临时通行证」，问「访客怎么领通行证？」。
+4. **核对。** 点开出处，查看资料名、版本、行号和原文。再试一个手册里没有的关键词；无命中时，应提示资料不足，而不是猜答案。
+
+> **资料边界：** 快照只属于当前副本，不会自动进入普通聊天或记忆。使用云端模型时，问题和命中的资料片段可能发送给模型服务商。
+
+### 从零号建立干净副本
+
+从空目录开始，按以下清单复制，不要直接复制整个正在使用的实例：
+
+<details>
+<summary><strong>展开复制清单</strong>：根目录、前端与内置文档</summary>
+
+- **根目录：** `start.bat`、`start-banner.mjs`、`start-build.mjs`、`package.json`、`package-lock.json`、`tsconfig.json`、`src/`、`test/`、`examples/`、`.env.example`、`hiero-llm.local.example.ps1`、`.gitignore`、`LICENSE`。测试目录只带源码和夹具。
+- **前端：** `frontend/src/`、`frontend/public/`，以及 `frontend/` 下的 `index.html`、`package.json`、`package-lock.json`、`tsconfig.json`、`vite.config.ts`。
+- **内置文档：** `README.md`、`ARCHITECTURE.md`、`docs/FEATURES.md`、`docs/DEVELOPING.md`。前端构建需要这四份文件。若要复跑组织验收，再带上 `docs/MULTI-AGENT-ARCHITECTURE.md` 和 `docs/organization-check.example.json`。
+
+**不要复制：** `.git/`、`.env`、已配置的 `hiero-llm.local.ps1`、`.hiero/`、`.agent/`、历史状态，以及前后端的 `node_modules/` 和 `dist/`。
+
+</details>
+
+启动前，为副本设置不同且固定的 `HIERO_UI_PORT`，避免浏览器在旧地址沿用旧聊天。同时运行多个副本时，`HIERO_WS_PORT` 也不能冲突（两者默认分别为 `5173` 和 `8080`）。不要同时启动同一目录的两个进程。
+
+在副本里运行 `.\start.bat --no-open`，打开终端打印的网址，确认看到新对话，再设置该副本的模型、工作区和能力。
+
+## 为什么从零号开始
+
+| 能力 | 对做副本有什么用 |
+| --- | --- |
+| **任务有验收** | 把执行、审批和验收分开看。模型说「完成了」，不等于任务通过验收。适合做带复核的交付助手。 |
+| **权限有边界** | 可以把普通聊天绑在只读工作区，做代码巡检员；需要审批的文件修改可以先看差异。Tools、Skills、MCP 按场景接入。 |
+| **资料有出处** | 知识库问答可查看原文；全局准则、项目记忆、深层记忆分开管理。干净副本不会继承旧密钥或后端任务历史。 |
+| **按需组队** | 普通聊天可委派只读调查。需要分工时，可配置组织角色、授权和提交规则，并单独验证组织规则。协作大厅提供受限的模型组织入口。 |
+
+> **权限提醒：** Docker 只覆盖终端与 `cmd:` 验收，不是整个 Agent 的安全沙箱。
 
 ## 配置
 
-Hiero 按以下顺序合并配置，优先级从高到低：
+日常模型设置直接在工作台完成。需要用文件管理连接参数时，可参考 [.env.example](.env.example)，或把 [本地模型示例](hiero-llm.local.example.ps1) 复制为 `hiero-llm.local.ps1` 后编辑。不要提交实际令牌。配置优先级是启动环境 → 工作区 `.hiero/config.json` → 实例配置。
 
-1. 环境变量
-2. 工作区配置 `.hiero/config.json`
-3. 用户配置 `~/.hiero/config.json`
+兼容服务通常选择「基础地址」；网关若要求使用指定 URL，可切换「完整端点」，零号会按所填地址发送。完整端点或不支持自动拉取目录的协议，可直接填模型 ID。详情见[模型配置](docs/FEATURES.md#12-模型配置)。
 
-### 模型配置
+想把副本做成只读巡检员，在启动前设置 `HIERO_READ_ONLY_CHAT_WORKSPACE` 为已存在的绝对目录。这限制的是**普通聊天**，不是整台工作台；独立任务和手工管理仍有各自的入口与权限。
 
-不要把真实密钥提交到仓库。可以从模板创建本地配置：
+### 零号实例的数据边界
 
-```powershell
-Copy-Item .\hiero-llm.local.example.ps1 .\hiero-llm.local.ps1
-notepad .\hiero-llm.local.ps1
-```
+#### 后端状态：配置、密钥、记忆与任务历史
 
-普通 CMD 请使用 `copy` 和 `notepad`。模板内容如下：
+默认放在 `%USERPROFILE%\.hiero-zero\instances\<实例目录标识>`。换启动目录就是新实例；项目记忆在实例内再按工作区区分。
 
-```powershell
-$env:HIERO_LLM_ENDPOINT = "https://你的兼容服务/v1/chat/completions"
-$env:HIERO_LLM_MODEL = "你的模型名"
-$env:HIERO_LLM_TOKENS = "你的令牌"
-```
+要把后端状态（包括聊天工具轨迹）写到 D 盘，在工作台打开 **菜单 → 设置 → 存储**，查看当前实例目录，填入 `D:\HieroData` 之类的本地绝对路径并保存。然后在启动终端按 `Ctrl+C` 停止零号，再双击 [start.bat](start.bat)。也可以点击「恢复默认目录」，同样在重启后生效。
 
-### Ollama / vLLM 本地模型
-
-Ollama（先执行 `ollama pull qwen3:8b`）：
-
-```dotenv
-HIERO_LLM_ENDPOINT=http://localhost:11434/v1/chat/completions
-HIERO_LLM_MODEL=qwen3:8b
-HIERO_LLM_TOKENS=
-```
-
-vLLM（以兼容 API 启动）：
+需要临时覆盖界面设置时，可改用启动环境变量：
 
 ```powershell
-vllm serve Qwen/Qwen2.5-7B-Instruct --host 0.0.0.0 --port 8000
+$env:HIERO_DATA_ROOT = 'D:\HieroData'
+.\start.bat --no-open
 ```
 
-```dotenv
-HIERO_LLM_ENDPOINT=http://localhost:8000/v1/chat/completions
-HIERO_LLM_MODEL=Qwen/Qwen2.5-7B-Instruct
-HIERO_LLM_TOKENS=EMPTY
-```
+请把数据根放在源码和业务工作区以外。启动时会打印实际实例路径。`HIERO_DATA_ROOT` 只从启动环境读取，优先于界面保存值；撤销覆盖可在当前 PowerShell 执行 `Remove-Item Env:HIERO_DATA_ROOT`，再重启。切换不会搬走或合并旧数据；新目录若是空的，可能需要重新配置模型。切回原根目录仍可使用原有数据。
 
-如果 vLLM 启用了 API key，把 `HIERO_LLM_TOKENS` 设为对应密钥。设置面板也可以填写这些字段。令牌与 Brave 搜索密钥会加密保存在 `~/.hiero/secrets.enc.json`，不会以明文留在 `.env` 中。
+如果选定的盘符不再可用而无法启动，可临时将 `HIERO_DATA_ROOT` 设为 `$env:USERPROFILE\.hiero-zero`，启动后在界面改选目录或恢复默认。退出后撤销覆盖，再正常启动。
 
-全部环境变量及其说明见 [docs/FEATURES.md 第 12 节](docs/FEATURES.md#12-模型配置)，这里不再重复。
+#### 网页聊天与偏好：浏览器单独保存
 
-## 项目结构
-
-```text
-src/             后端：状态机、Agent 执行器、工具网关、模型网关、运行时
-frontend/src/    前端：React + Vite 工作台、设置面板、终端、运行时事件
-test/            后端测试
-examples/        示例：real-test.ts（真实 API 调用，需自行配置模型）、custom-tool/（自定义工具示例）
-docs/            功能说明
-```
-
-各模块的职责说明见 [ARCHITECTURE.md](ARCHITECTURE.md) 和 [docs/FEATURES.md](docs/FEATURES.md)。
-
-## 开发指南
-
-编译后端：
+聊天正文和界面偏好按浏览器配置文件和工作台地址保存，不随后端数据根移动。例如用独立 Edge 配置文件把新对话存在 D 盘：
 
 ```powershell
-npm run build
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+& $edge '--user-data-dir=D:\HieroBrowser\zero' 'http://127.0.0.1:5173'
 ```
 
-构建前端：
+安装路径或端口不同请替换成实际值。以后使用同一个配置文件和同一个网址，可在 `edge://version` 核对配置文件目录。旧聊天不会自动导入。
 
-```powershell
-npm run build:frontend
-```
+#### 工作区产物、终端日志与临时文件
 
-## 测试
+- **工作区：** 长回复留在 `.hiero/replies`；项目配置、项目 Skill 和 Git 资源仍归工作区。
+- **终端日志：** 可重定向到已建立的目录，例如 `.\start.bat --no-open *> 'D:\HieroLogs\zero.log'`。
+- **临时文件：** 验收与下载临时文件由启动进程的 `TEMP` / `TMP` 决定，无需改 Windows 全局设置。
+
+## 常见问题
+
+| 遇到什么 | 先检查什么 |
+| --- | --- |
+| 首次启动报 `ENOTCACHED` | npm 离线缓存不全；补齐缓存，或恢复软件源访问并退出离线模式。 |
+| 网页能打开，发消息失败 | 检查模型服务是否可访问，再核对地址模式、模型 ID 和令牌。 |
+| 新副本看到旧聊天 | 核对工作台地址和浏览器配置文件。复用旧地址会沿用该来源的聊天记录；给副本换一个固定端口或独立配置文件。 |
+| 工具被拒绝 | 查看失败原因，核对工具启停、工作区、权限和审批。不要为了重试直接扩大权限。 |
+
+## 开发与扩展
+
+改用途，先改副本的模型、工具和规则；补新能力，再改对应模块。`src/` 是运行时和治理，`frontend/src/` 是工作台，`test/` 是回归，`examples/` 是扩展示例。修改工具、模型路由或组织规则，不必先重写整个执行循环。
+
+- [功能与设置](docs/FEATURES.md)：聊天、独立任务、审批、技能、MCP 和记忆。
+- [架构与目录职责](ARCHITECTURE.md)：找出该改哪个模块，以及哪些文件不应进入净副本。
+- [二次开发指南](docs/DEVELOPING.md)：新增工具和运行回归。
+
+若已复制组织验收材料，`docs/MULTI-AGENT-ARCHITECTURE.md` 另有角色、授权、评审和离线验收说明。
 
 ```powershell
 npm test
+npm run build:frontend
 ```
 
-当前共有 92 个测试文件、484 个后端测试用例。并行运行偶尔会出现不稳定的失败（网关相关用例对时序敏感），建议串行运行：
-
-```powershell
-node --test --test-concurrency=1 dist/test/*.test.js
-```
-
-前端的类型检查与构建：
-
-```powershell
-Set-Location frontend
-npm run build
-```
-
-## 已知限制
-
-完整列表见 [docs/FEATURES.md 第 14 节](docs/FEATURES.md#14-已知限制)。最需要注意的是：Docker 沙箱只覆盖终端和 `cmd:` 验收命令，不是完整安全沙箱。
-
-## 贡献
-
-欢迎通过 [GitHub Issues](https://github.com/baijieO-o/hiero/issues) 提交问题或建议。
-
-## 许可证
-
-本项目基于 [MIT License](LICENSE) 发布。
-
-版权所有 © 2026 baijie（白皆）。
-
-## 联系方式
-
-- GitHub Issues：<https://github.com/baijieO-o/hiero/issues>
+零号基于 [MIT License](LICENSE) 开源。

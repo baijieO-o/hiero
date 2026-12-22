@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createServer, type Server } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HieroRuntime } from '../src/hiero-runtime.js';
@@ -70,19 +70,20 @@ async function runOnce(repo: string, width: string | undefined): Promise<{ resul
   return output;
 }
 
-test('branch retry runs candidates through the runtime, returns a result, and leaves no branches or worktrees behind', async () => {
+test('branch retry rejects a task without executable acceptance before starting candidates', async () => {
   const repo = makeRepo();
   try {
     const headBefore = git(repo, ['rev-parse', 'HEAD']);
     const single = await runOnce(repo, undefined);
     const branched = await runOnce(repo, '2');
-    // The branch path must issue more model calls than the single path, otherwise it silently fell back.
-    assert.ok(branched.calls > single.calls, `branch path should call the model more (single=${single.calls}, branched=${branched.calls})`);
-    assert.equal(branched.result?.status, 'completed');
-    assert.equal(branched.result?.summary, 'branch answer');
+    assert.equal(single.result?.status, 'completed');
+    assert.ok(single.calls > 0, 'the same task runs normally without branch retry');
+    assert.equal(branched.result?.status, 'failed');
+    assert.match(branched.result?.summary ?? '', /requires a non-empty cmd: acceptance criterion/);
+    assert.equal(branched.calls, 0, 'no candidate may call the model without executable acceptance');
     assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, 'main branch head must be unchanged when nothing was written');
-    assert.equal(git(repo, ['branch', '--list', 'hiero/branch-*']), '', 'candidate branches must be deleted');
-    assert.equal(existsSync(join(repo, '.hiero', 'branches')) ? git(repo, ['worktree', 'list']).split('\n').filter((line) => line.includes('branches')).length : 0, 0, 'candidate worktrees must be removed');
+    assert.equal(git(repo, ['branch', '--list', 'hiero/instances/*']), '', 'candidate branches must be deleted');
+    assert.equal(git(repo, ['worktree', 'list', '--porcelain']).match(/^worktree /gm)?.length, 1, 'candidate worktrees must be removed');
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

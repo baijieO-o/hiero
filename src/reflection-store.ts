@@ -1,5 +1,6 @@
 import { mkdir, readFile, appendFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { instanceWorkspaceDataDir } from './instance-data.js';
 
 const REFLECTION_FILE = 'reflections.jsonl';
 export const REFLECTION_LOAD_LIMIT = 5;
@@ -14,15 +15,15 @@ export interface Reflection {
 }
 
 function reflectionPath(workspacePath: string): string {
-  return join(workspacePath, '.hiero', REFLECTION_FILE);
+  return join(instanceWorkspaceDataDir(workspacePath), REFLECTION_FILE);
 }
 
-/** Appends one reflection per failed attempt to `.hiero/reflections.jsonl`. Long summaries are truncated. */
+/** Appends one reflection per failed attempt. Long summaries are truncated. */
 export async function appendReflection(workspacePath: string, taskId: string, attempt: number, failureSummary: string): Promise<void> {
   const summary = failureSummary.trim();
   if (!summary) return;
   const path = reflectionPath(workspacePath);
-  await mkdir(join(path, '..'), { recursive: true });
+  await mkdir(dirname(path), { recursive: true });
   const record: Reflection = {
     saved_at: new Date().toISOString(),
     task_id: taskId,

@@ -1,6 +1,7 @@
 import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SecretStore, type SecretName } from './secret-store.js';
+import { resolveModelEndpoint, resolveModelCatalogEndpoint } from './model-endpoint.js';
 
 const LOCAL_FILES = ['.env', 'hiero-llm.local.ps1'];
 const SAVE_FILE = '.env';
@@ -9,15 +10,12 @@ const SECRET_ENV_KEYS: readonly SecretName[] = ['HIERO_LLM_TOKENS', 'HIERO_LLM_P
 
 /** Appends /chat/completions when the user typed only a base URL. */
 export function normalizeEndpoint(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  return trimmed.endsWith('/chat/completions') ? trimmed : `${trimmed}/chat/completions`;
+  return resolveModelEndpoint(raw, 'openai', 'base');
 }
 
 /** Turns a chat-completions endpoint or a bare base URL into the matching `/models` URL. */
 export function modelsEndpoint(raw: string): string {
-  const base = normalizeEndpoint(raw).replace(/\/chat\/completions$/, '');
-  return base ? `${base}/models` : '';
+  return resolveModelCatalogEndpoint(raw, 'openai', 'base');
 }
 
 /**

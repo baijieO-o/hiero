@@ -1,4 +1,5 @@
 ﻿import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { error, type EvidenceRecord, type TaskContract } from './contracts.js';
 import { memoryContext } from './memory-store.js';
 import { deepRecallContext } from './deep-memory.js';
@@ -8,7 +9,7 @@ import { ContextManager } from './context-manager.js';
 import type { CapabilityRouter } from './capability-router.js';
 import type { ContextCompactor } from './context-compactor.js';
 
-const searchToolsDefinition: ModelToolDefinition = { type: 'function', function: { name: 'search_tools', description: 'Find available tools by capability. Full schemas are returned only for matching tools.', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } } };
+const searchToolsDefinition: ModelToolDefinition = { type: 'function', function: { name: 'search_tools', description: 'Discover available tools during planning when the current tools do not cover a needed capability. Adds matching schemas for later calls; does not execute those tools or grant permission.', parameters: { type: 'object', properties: { query: { type: 'string', description: 'Short capability keywords, not the full user request or tool arguments.' } }, required: ['query'] } } };
 /** Tools that never change workspace or memory state; the only ones a read-only DAG task may call. */
 export const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set(['read_file', 'list_dir', 'memory_recall']);
 export interface ReActResult { response: ModelResponse; evidence: EvidenceRecord[]; messages: ModelMessage[]; }
@@ -40,31 +41,40 @@ function clipToolResult(serialized: string): string {
   return `${serialized.slice(0, head)}\n…[${serialized.length - MAX_TOOL_RESULT_CHARS} chars omitted]…\n${serialized.slice(-tail)}`;
 }
 
-/**
- * A crash can leave an assistant turn whose tool calls were only partly answered. Those calls are not
- * re-run (their side effects are unknown); each gets an explicit error result so the history stays valid.
- */
-/** Normalises tool arguments so the same call compares equal regardless of key order or whitespace. */
-function canonicalArgs(raw: string): string {
-  try { return JSON.stringify(JSON.parse(raw) as unknown); } catch { return raw; }
+function parsedArgs(raw: string): unknown {
+  try { return JSON.parse(raw) as unknown; } catch { return raw; }
 }
 
-function closeInterruptedToolCalls(messages: ModelMessage[]): void {
-  let lastAssistant = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === 'assistant' && (messages[i]?.tool_calls?.length ?? 0) > 0) { lastAssistant = i; break; }
+function interruptedToolResult(name: string): string {
+  return JSON.stringify({ error: `Tool '${name}' was interrupted before it returned and was not re-run. Check its effect before repeating it.` });
+}
+
+function closeInterruptedToolCalls(messages: ModelMessage[]): Map<string, unknown[]> {
+  const interrupted = new Map<string, unknown[]>();
+  for (let i = 0; i < messages.length; i++) {
+    const assistant = messages[i];
+    if (assistant?.role !== 'assistant' || !assistant.tool_calls?.length) continue;
+    let end = i + 1;
+    const results = new Map<string, string>();
+    while (messages[end]?.role === 'tool') {
+      const result = messages[end++];
+      if (result?.tool_call_id) results.set(result.tool_call_id, result.content);
+    }
+    const missing: ModelMessage[] = [];
+    for (const call of assistant.tool_calls) {
+      const { name, arguments: raw } = call.function;
+      const content = interruptedToolResult(name);
+      const result = results.get(call.id);
+      if (result !== undefined && result !== content) continue;
+      const blocked = interrupted.get(name) ?? [];
+      blocked.push(parsedArgs(raw));
+      interrupted.set(name, blocked);
+      if (result === undefined) missing.push({ role: 'tool', content, tool_call_id: call.id, name });
+    }
+    messages.splice(end, 0, ...missing);
+    i = end + missing.length - 1;
   }
-  if (lastAssistant < 0) return;
-  const answered = new Set(messages.slice(lastAssistant + 1).flatMap((message) => message.role === 'tool' && message.tool_call_id ? [message.tool_call_id] : []));
-  for (const call of messages[lastAssistant]?.tool_calls ?? []) {
-    if (answered.has(call.id)) continue;
-    messages.push({
-      role: 'tool',
-      content: JSON.stringify({ error: `Tool '${call.function.name}' was interrupted before it returned and was not re-run. Check its effect before repeating it.` }),
-      tool_call_id: call.id,
-      name: call.function.name,
-    });
-  }
+  return interrupted;
 }
 
 export class AgentExecutor {
@@ -117,13 +127,13 @@ export class AgentExecutor {
     const completedRecords = new Map<string, EvidenceRecord>();
     for (const record of evidence) completedRecords.set(record.intent_id, record);
     // Arguments of completed calls. Resumed evidence does not carry them, so take them from the assistant tool calls in history.
-    const completedArgs = new Map<string, string>();
+    const completedArgs = new Map<string, unknown>();
+    const interruptedCalls = options.resume ? closeInterruptedToolCalls(messages) : undefined;
     if (options.resume) {
-      closeInterruptedToolCalls(messages);
       for (const message of messages) {
         if (message.role !== 'assistant' || !message.tool_calls) continue;
         for (const call of message.tool_calls) {
-          if (call.id && completedRecords.has(call.id)) completedArgs.set(call.id, canonicalArgs(call.function.arguments));
+          if (call.id && completedRecords.has(call.id)) completedArgs.set(call.id, parsedArgs(call.function.arguments));
         }
       }
     }
@@ -150,11 +160,15 @@ export class AgentExecutor {
         if (repeatCount >= MAX_REPEATED_CALLS) {
           throw error('MOD-005', 'blocker', `Tool '${call.function.name}' was called ${repeatCount} times in a row with identical arguments.`, 'Change the arguments or approach instead of repeating the same call.');
         }
+        if (interruptedCalls?.get(call.function.name)?.some((blocked) => isDeepStrictEqual(blocked, args))) {
+          messages.push({ role: 'tool', content: interruptedToolResult(call.function.name), tool_call_id: call.id, name: call.function.name });
+          continue;
+        }
         // Providers may reuse an id in a later turn, so a replay must also match tool name and arguments.
         const replay = call.id ? completedRecords.get(call.id) : undefined;
         const knownArgs = call.id ? completedArgs.get(call.id) : undefined;
         // Resumed evidence has no stored arguments, so a replay is accepted only when the call provably matches.
-        const sameCall = replay !== undefined && replay.tool_name === call.function.name && knownArgs === canonicalArgs(call.function.arguments);
+        const sameCall = replay !== undefined && replay.tool_name === call.function.name && isDeepStrictEqual(knownArgs, args);
         if (replay && sameCall) {
           messages.push({ role: 'tool', content: clipToolResult(JSON.stringify(replay)), tool_call_id: call.id, name: call.function.name });
           continue;
@@ -167,7 +181,7 @@ export class AgentExecutor {
         evidence.push(record);
         messages.push({ role: 'tool', content: clipToolResult(JSON.stringify(record)), tool_call_id: call.id, name: call.function.name });
         completedRecords.set(record.intent_id, record);
-        completedArgs.set(record.intent_id, canonicalArgs(call.function.arguments));
+        completedArgs.set(record.intent_id, args);
         await options.onCheckpoint?.(messages, evidence);
       }
       const stepFeedback = await options.onStep?.(evidence);

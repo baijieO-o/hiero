@@ -8,6 +8,7 @@ let server: Server;
 let baseUrl = '';
 let lastBody: Record<string, unknown> | undefined;
 let lastHeaders: IncomingMessage['headers'] = {};
+let lastPath: string | undefined;
 let nextStatus = 200;
 
 before(async () => {
@@ -17,12 +18,17 @@ before(async () => {
     req.on('end', () => {
       lastBody = JSON.parse(raw) as Record<string, unknown>;
       lastHeaders = req.headers;
+      lastPath = req.url;
       if (nextStatus !== 200) {
         res.writeHead(nextStatus, { 'content-type': 'application/json' });
         res.end('{"error":"nope"}');
         return;
       }
       res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.headers['x-goog-api-key']) {
+        res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'checking' }] } }] }));
+        return;
+      }
       res.end(JSON.stringify({
         content: [
           { type: 'text', text: 'checking' },
@@ -57,6 +63,32 @@ test('Anthropic 端点规范化补全 /v1/messages', () => {
   assert.equal(normalizeAnthropicEndpoint('https://api.anthropic.com'), 'https://api.anthropic.com/v1/messages');
   assert.equal(normalizeAnthropicEndpoint('https://api.anthropic.com/v1/'), 'https://api.anthropic.com/v1/messages');
   assert.equal(normalizeAnthropicEndpoint('https://gw.example/v1/messages'), 'https://gw.example/v1/messages');
+});
+
+test('transport preserves a custom endpoint and only completes the pathname in base mode', async () => {
+  const complete = async (endpoint: string, endpointMode: 'base' | 'exact') => {
+    const transport = transportForProtocol({ endpoint: baseUrl + endpoint, endpointMode, protocol: 'anthropic' }, undefined, () => ({}));
+    await transport.complete({ prompt: 'hi', model: 'claude-x' }, 'mock-key');
+  };
+  await complete('/dispatch/custom/?api-version=2025-01-01&tag=a%20b&tag=%2f', 'exact');
+  assert.equal(lastPath, '/dispatch/custom/?api-version=2025-01-01&tag=a%20b&tag=%2f');
+  assert.equal(lastHeaders['x-api-key'], 'mock-key');
+  await complete('/proxy/v1?api-version=2025-01-01', 'base');
+  assert.equal(lastPath, '/proxy/v1/messages?api-version=2025-01-01');
+  await complete('/proxy/v1/messages/?api-version=2025-01-01', 'base');
+  assert.equal(lastPath, '/proxy/v1/messages?api-version=2025-01-01');
+});
+
+test('Gemini base mode adds the stream operation; exact mode uses the same URL for both', async () => {
+  for (const stream of [false, true]) {
+    const req = { prompt: 'hi', model: 'gemini/demo', ...(stream ? { onDelta: () => {} } : {}) };
+    const exact = transportForProtocol({ endpoint: `${baseUrl}/fixed/?tag=a%20b`, protocol: 'gemini', endpointMode: 'exact' }, undefined, () => ({}));
+    await exact.complete(req, 'mock-key');
+    assert.equal(lastPath, '/fixed/?tag=a%20b');
+    const base = transportForProtocol({ endpoint: `${baseUrl}/gemini?tag=a%20b`, protocol: 'gemini' }, undefined, () => ({}));
+    await base.complete(req, 'mock-key');
+    assert.equal(lastPath, `/gemini/v1beta/models/gemini%2Fdemo:${stream ? 'streamGenerateContent?tag=a%20b&alt=sse' : 'generateContent?tag=a%20b'}`);
+  }
 });
 
 test('Anthropic 传输发送正确的请求头与工具定义，并解析 tool_use 与 usage', async () => {

@@ -19,12 +19,12 @@ test('browser tools mark clicks and typing as irreversible while reads stay read
   assert.ok(actions.every((tool) => tool.irreversible === true));
 });
 
-test('shared browser needs the desktop shell and refuses agent actions while paused', async () => {
-  const unconfigured = new BrowserSessions();
+test('shared browser requires an explicit endpoint and refuses agent actions while paused', async () => {
+  const unconfigured = BrowserSessions.fromEnvironment({ HIERO_HEADLESS_CDP_URL: 'http://127.0.0.1:9333' });
   await assert.rejects(unconfigured.open('shared', 'https://example.com/'), /共享浏览器未配置/);
   await unconfigured.close();
 
-  const sessions = new BrowserSessions({ sharedCdpUrl: 'http://127.0.0.1:1' });
+  const sessions = BrowserSessions.fromEnvironment({ HIERO_SHARED_CDP_URL: 'http://127.0.0.1:1' });
   sessions.setAgentPaused(true);
   assert.equal(sessions.isAgentPaused(), true);
   await assert.rejects(sessions.click('shared', 'button', 'Go'), /已暂停/);

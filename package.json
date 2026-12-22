@@ -1,6 +1,6 @@
 {
   "name": "hiero-agent",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "Hiero: a personal agent workbench with an explicit state machine, objective verification and fail-closed Docker execution.",
   "license": "MIT",
   "repository": {
@@ -33,14 +33,14 @@
     "build": "tsc",
     "start": "npm run build && node dist/src/server.js",
     "test": "npm run build && node --test dist/test/*.test.js",
+    "test:chat-restart": "npm run build && npm run build:frontend && node --test dist/test/chat-restart.e2e.js",
+    "test:organization-replay": "npm run build && npm run build:frontend && node --test dist/test/organization-replay.e2e.js",
     "build:frontend": "npm --prefix frontend run build",
-    "desktop": "electron electron/main.cjs",
     "prepack": "npm run build:frontend && npm run build"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
     "@types/ws": "^8.18.2",
-    "electron": "^45.3.0",
     "typescript": "^7.0.2"
   },
   "dependencies": {

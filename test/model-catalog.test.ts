@@ -28,6 +28,16 @@ test('fetchModelCatalog reports upstream HTTP errors', async () => {
   await assert.rejects(fetchModelCatalog('https://api.example.com/v1', 'sk-test', fetchImpl), /HTTP 401/);
 });
 
+test('catalog preserves the Responses base query and never guesses a catalog for an exact endpoint', async () => {
+  const endpoint = 'https://api.example.com/v1/responses?api-version=2025-01-01';
+  const fetchImpl: typeof fetch = async (url) => {
+    assert.equal(String(url), 'https://api.example.com/v1/models?api-version=2025-01-01');
+    return jsonResponse(200, { data: [{ id: 'demo' }] });
+  };
+  assert.deepEqual(await fetchModelCatalog(endpoint, 'test', fetchImpl, 'openai-responses'), ['demo']);
+  await assert.rejects(fetchModelCatalog(endpoint, 'test', fetchImpl, 'openai-responses', 'exact'), /手动填写/);
+});
+
 test('fetchModelCatalog requires a base URL and an API key', async () => {
   const fetchImpl = (async () => jsonResponse(200, { data: [] })) as typeof fetch;
   await assert.rejects(fetchModelCatalog('', 'sk-test', fetchImpl), /Base URL/);

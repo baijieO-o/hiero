@@ -1,7 +1,7 @@
 ﻿import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactElement } from 'react';
+import { resolveModelEndpoint, type ModelEndpointMode, type ModelProtocol } from '../../src/model-endpoint.js';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { storeDefaultModel } from './model-catalog-store';
 import { RUNTIME_WS_URL } from './runtime-url';
 import { buildCustomServer, describeServer, needsEnableConfirmation, type CustomServerInput, type McpServerDraft, type McpTransport } from './mcp-model';
 import { THEME_PRESETS, THEME_VARIABLES, exportTheme, parseThemeFile, sanitizePalette, type ThemePalette } from './theme-model';
@@ -14,7 +14,6 @@ export interface PreferenceValues {
   accentColor: string;
   sendKey: SendKey;
   autoScroll: boolean;
-  customCursor: boolean;
   fontSize: number;
   uiFontSize: number;
   bubbleWidth: number;
@@ -63,7 +62,7 @@ interface PreferenceField {
 }
 
 // Sidebar categories. Preference categories map to a schema domain; the rest are custom forms.
-export type SettingsCategoryKey = 'appearance' | 'typography' | 'interaction' | 'motion' | 'subagent' | 'model' | 'mcp';
+export type SettingsCategoryKey = 'appearance' | 'typography' | 'interaction' | 'motion' | 'subagent' | 'model' | 'mcp' | 'storage';
 export const SETTINGS_CATEGORIES: { key: SettingsCategoryKey; label: string; domain?: string }[] = [
   { key: 'appearance', label: '外观', domain: '外观' },
   { key: 'typography', label: '排版', domain: '排版' },
@@ -72,6 +71,7 @@ export const SETTINGS_CATEGORIES: { key: SettingsCategoryKey; label: string; dom
   { key: 'subagent', label: '子代理' },
   { key: 'model', label: '模型与网关' },
   { key: 'mcp', label: 'MCP 服务器' },
+  { key: 'storage', label: '存储' },
 ];
 
 // Declarative schema: the form is rendered from this list, so new settings only need a new entry.
@@ -84,7 +84,6 @@ export const PREFERENCE_SCHEMA: PreferenceField[] = [
   { key: 'compact', domain: '外观', title: '紧凑模式', description: '缩小消息之间的间距', type: 'boolean', default: false },
   { key: 'reduceMotion', domain: '外观', title: '减少动效', description: '关闭过渡动画', type: 'boolean', default: false, advanced: true },
   { key: 'sendKey', domain: '交互', title: '发送快捷键', description: 'Enter 发送，或 Ctrl/Cmd+Enter 发送', type: 'enum', options: [{ value: 'enter', label: 'Enter 发送' }, { value: 'mod-enter', label: 'Ctrl/Cmd+Enter 发送' }], default: 'enter' },
-  { key: 'customCursor', domain: '交互', title: '自定义光标', description: '用圆环光标替换系统指针，右键可打开径向菜单；关闭后使用系统光标', type: 'boolean', default: true },
   { key: 'autoScroll', domain: '交互', title: '流式输出自动吸底', description: '回复生成时自动滚动到底部', type: 'boolean', default: true, advanced: true },
   { key: 'wrapCode', domain: '交互', title: '代码块自动换行', description: '长代码行换行显示，而不是横向滚动', type: 'boolean', default: false, advanced: true },
   { key: 'backgroundImage', domain: '外观', title: '背景图片', description: '图片地址（http(s):// 或 file 可访问的 URL），或上传本地图片；留空则不使用背景图', type: 'text', default: '' },
@@ -137,7 +136,7 @@ export interface SubagentPreferences {
   chatToolRounds: number;
 }
 
-export const SUBAGENT_DEFAULTS: SubagentPreferences = { enabled: true, maxTurns: 4, resultLimit: 4000, maxConcurrent: 2, maxPerChat: 6, chatToolRounds: -1 };
+export const SUBAGENT_DEFAULTS: SubagentPreferences = { enabled: true, maxTurns: 4, resultLimit: 4000, maxConcurrent: -1, maxPerChat: -1, chatToolRounds: -1 };
 
 interface SubagentState {
   values: SubagentPreferences;
@@ -151,7 +150,16 @@ export const useSubagentPreferences = create<SubagentState>()(persist((set) => (
   reset: () => set({ values: SUBAGENT_DEFAULTS }),
 }), {
   name: 'hiero-subagent',
-  version: 1,
+  version: 2,
+  migrate: (persisted, version) => {
+    const saved = (persisted as Partial<SubagentState> | undefined)?.values;
+    if (version !== 1 || !saved) return persisted;
+    return { values: {
+      ...saved,
+      maxConcurrent: saved.maxConcurrent === 2 ? SUBAGENT_DEFAULTS.maxConcurrent : saved.maxConcurrent,
+      maxPerChat: saved.maxPerChat === 6 ? SUBAGENT_DEFAULTS.maxPerChat : saved.maxPerChat,
+    } };
+  },
   merge: (persisted, current) => {
     const saved = (persisted as Partial<SubagentState> | undefined)?.values;
     return { ...current, values: { ...SUBAGENT_DEFAULTS, ...saved } };
@@ -200,15 +208,16 @@ export const TASK_MODEL_KIND_TEXT: Record<TaskModelKindId, string> = {
 
 export interface ModelSettings {
   endpoint: string;
-  protocol?: string;
+  endpoint_mode?: ModelEndpointMode;
+  protocol?: ModelProtocol;
   model: string;
   token_count: number;
   task_models?: Partial<Record<TaskModelKindId, string>>;
   model_candidates?: string[];
-  providers?: Array<{ name: string; endpoint: string; protocol: string; model_count: number }>;
+  providers?: Array<{ name: string; endpoint: string; protocol: ModelProtocol; model_count: number }>;
 }
 
-const PROTOCOL_LABELS: Record<string, string> = {
+const PROTOCOL_LABELS: Record<ModelProtocol, string> = {
   openai: 'OpenAI Chat Completions',
   'openai-responses': 'OpenAI Responses',
   anthropic: 'Anthropic Messages',
@@ -442,18 +451,45 @@ function PreferenceControl({ field, value, onChange }: { field: PreferenceField;
 
 export type ModelListState = { status: 'idle' } | { status: 'loading' } | { status: 'ready'; models: string[] } | { status: 'error'; message: string };
 
-export function ModelGatewayForm({ modelSettings, saveState, onSave, modelList, onFetchModels }: { modelSettings: ModelSettings | null; saveState: SaveState; onSave: (input: { endpoint: string; protocol: string; model: string; tokens: string; task_models: Partial<Record<TaskModelKindId, string>> }) => void; modelList: ModelListState; onFetchModels: (input: { endpoint: string; tokens: string }) => void }): ReactElement {
+export type ModelCatalogQuery = { endpoint: string; endpoint_mode: ModelEndpointMode; tokens: string; protocol: ModelProtocol };
+export type ModelSettingsDraft = ModelCatalogQuery & { model: string; task_models: Partial<Record<TaskModelKindId, string>> };
+
+export function ModelGatewayForm({ modelSettings, saveState, onSave, modelList, onFetchModels }: { modelSettings: ModelSettings | null; saveState: SaveState; onSave: (input: ModelSettingsDraft) => void; modelList: ModelListState; onFetchModels: (input: ModelCatalogQuery) => void }): ReactElement {
   const [endpoint, setEndpoint] = useState('');
-  const [protocol, setProtocol] = useState<string>('openai');
+  const [endpointMode, setEndpointMode] = useState<ModelEndpointMode>('base');
+  const [protocol, setProtocol] = useState<ModelProtocol>('openai');
   const [model, setModel] = useState('');
   const [tokens, setTokens] = useState('');
   const [taskModels, setTaskModels] = useState<Partial<Record<TaskModelKindId, string>>>({});
   const [dirty, setDirty] = useState(false);
+  const [catalogCurrent, setCatalogCurrent] = useState(false);
+  const [modelQuery, setModelQuery] = useState('');
   const candidates = modelSettings?.model_candidates ?? [];
+  const saving = saveState.status === 'saving';
+  const catalog = catalogCurrent ? modelList : null;
+  const query = modelQuery.trim().toLowerCase();
+  const visibleModels = catalog?.status === 'ready' ? [...new Set(catalog.models)].filter((id) => id.toLowerCase().includes(query)) : [];
+  const providers = modelSettings?.providers ?? [];
+  const supportsEndpointModes = modelSettings?.endpoint_mode !== undefined;
+  const canFetchCatalog = supportsEndpointModes && endpointMode === 'base' && (protocol === 'openai' || protocol === 'openai-responses');
+  const geminiBase = protocol === 'gemini' && endpointMode === 'base';
+  const geminiModel = model.trim();
+  const previewModel = geminiModel && geminiModel !== 'auto' ? geminiModel : '{model}';
+  const preview = useMemo(() => {
+    const input = endpoint.trim() || modelSettings?.endpoint || '';
+    try {
+      const url = resolveModelEndpoint(input, protocol, endpointMode, { model: previewModel, stream: false });
+      const streamUrl = geminiBase ? resolveModelEndpoint(input, protocol, endpointMode, { model: previewModel, stream: true }) : '';
+      return { url, streamUrl };
+    } catch (cause) {
+      return { error: cause instanceof Error ? cause.message : String(cause) };
+    }
+  }, [endpoint, modelSettings?.endpoint, protocol, endpointMode, previewModel, geminiBase]);
 
   useEffect(() => {
     if (!modelSettings || dirty) return;
     setEndpoint(modelSettings.endpoint);
+    setEndpointMode(modelSettings.endpoint_mode ?? 'base');
     setProtocol(modelSettings.protocol ?? 'openai');
     setModel(modelSettings.model);
     setTaskModels(modelSettings.task_models ?? {});
@@ -463,108 +499,124 @@ export function ModelGatewayForm({ modelSettings, saveState, onSave, modelList, 
     if (saveState.status === 'saved') {
       setTokens('');
       setDirty(false);
+      setCatalogCurrent(false);
     }
   }, [saveState]);
 
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    onSave({ endpoint, protocol, model, tokens, task_models: taskModels });
+  const save = () => {
+    if (!dirty || saving || preview.error || !supportsEndpointModes) return;
+    onSave({ endpoint, endpoint_mode: endpointMode, protocol, model, tokens, task_models: taskModels });
   };
+  const editConnection = <T,>(update: (value: T) => void, value: T) => {
+    update(value);
+    setDirty(true);
+    setCatalogCurrent(false);
+  };
+  const chooseModel = (id: string) => { setModel(id); setDirty(true); };
 
   const statusText = saveState.status === 'saving'
     ? '正在保存…'
-    : saveState.status === 'saved'
-      ? `已保存到本地 .env，当前令牌 ${saveState.tokenCount} 个，新请求立即使用。`
-      : saveState.status === 'error'
+    : saveState.status === 'error' && dirty
         ? `保存失败：${saveState.message}`
-        : dirty ? '有未保存的修改。' : '';
+        : dirty ? '有未保存的修改' : saveState.status === 'saved' ? '已保存，新请求使用新配置' : '当前配置已加载';
 
-  return <form className="settings-gateway-form model-config" onSubmit={submit}>
+  return <form className="model-config" onSubmit={(event) => event.preventDefault()}>
+    <dl className="model-config-overview">
+      <div><dt>已保存的协议</dt><dd>{PROTOCOL_LABELS[modelSettings?.protocol ?? 'openai'] ?? modelSettings?.protocol}</dd></div>
+      <div><dt>已保存的默认模型</dt><dd><code>{modelSettings?.model || '未设置'}</code></dd></div>
+      <div><dt>已保存的密钥</dt><dd>{modelSettings?.token_count ?? 0} 个</dd></div>
+    </dl>
+    <fieldset className="model-config-fields" disabled={saving} aria-label="模型网关配置">
     <section className="model-config-block">
-      <h4>全局配置</h4>
-      <label className="settings-field">
-        <span><strong>Global Base URL</strong><small>供应商的基础地址，例如 https://example.com/v1；路径会按所选协议自动补全</small></span>
-        <input value={endpoint} onChange={(event) => { setEndpoint(event.target.value); setDirty(true); }} placeholder="https://..." aria-label="Global Base URL" />
+      <header><span>01</span><div><h4>网关连接</h4><p>配置默认请求使用的地址、协议和凭据。</p></div></header>
+      <label className="model-config-field">
+        <strong>地址模式</strong>
+        <select value={endpointMode} onChange={(event) => editConnection(setEndpointMode, event.target.value === 'exact' ? 'exact' : 'base')}>
+          <option value="base">基础地址 · 按协议补全</option>
+          <option value="exact">完整端点 · 不拼接后缀</option>
+        </select>
       </label>
-      <label className="settings-field">
-        <span><strong>Global 协议</strong><small>该地址使用的接口协议：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 或 Google Gemini generateContent</small></span>
-        <select value={protocol} onChange={(event) => { setProtocol(event.target.value); setDirty(true); }} aria-label="Global 协议">
+      <label className="model-config-field">
+        <strong>{endpointMode === 'exact' ? '完整端点' : '基础地址'}</strong>
+        <input value={endpoint} onChange={(event) => editConnection(setEndpoint, event.target.value)} placeholder={endpointMode === 'exact' ? 'https://example.com/custom/inference' : 'https://example.com/v1'} spellCheck={false} />
+        <small>地址留空沿用已保存的地址。不要在地址中放置密钥。</small>
+      </label>
+      <label className="model-config-field">
+        <strong>接口协议</strong>
+        <select value={protocol} onChange={(event) => {
+          const value = event.target.value;
+          if (value === 'openai' || value === 'openai-responses' || value === 'anthropic' || value === 'gemini') editConnection(setProtocol, value);
+        }}>
           {Object.entries(PROTOCOL_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>
-      <label className="settings-field">
-        <span><strong>Global API Key</strong><small>多个用逗号分隔，用于轮换。已保存 {modelSettings?.token_count ?? 0} 个；留空则保留原有密钥。保存在本地 .env，不会回显。</small></span>
-        <input type="password" value={tokens} onChange={(event) => { setTokens(event.target.value); setDirty(true); }} placeholder={modelSettings?.token_count ? '••••••（已保存，留空保留）' : 'sk-...'} aria-label="Global API Key" autoComplete="off" />
+      <div className="model-config-field model-config-preview">
+        <strong>请求地址预览（POST）</strong>
+        {preview.error ? <small className="settings-save-error" role="status">{preview.error}</small> : preview.url ? <>
+          <code>{preview.url}</code>
+          {preview.streamUrl && <small>流式：<code>{preview.streamUrl}</code></small>}
+        </> : <small>尚未设置请求地址。</small>}
+        {geminiBase && preview.url && <small>预览按默认模型显示；任务路由可能使用不同模型。自动模式下，%7Bmodel%7D 是模型 ID 占位符。</small>}
+        {protocol === 'gemini' && endpointMode === 'exact' && <small>普通和流式请求都使用此地址；不会自动切换操作或修改查询参数。是否支持流式由网关决定。</small>}
+        {modelSettings && !supportsEndpointModes && <small className="settings-save-error">当前后端不支持新版地址设置，请重启后端后重新打开设置。</small>}
+      </div>
+      <label className="model-config-field">
+            <strong>API 密钥</strong>
+            <input type="password" value={tokens} onChange={(event) => editConnection(setTokens, event.target.value)} placeholder={modelSettings?.token_count ? '留空保留已保存的密钥' : '输入 API 密钥'} aria-label="API 密钥" autoComplete="off" />
+            <small>多个密钥用逗号分隔。密钥保存在本地，不会回显。</small>
       </label>
+      <details className="model-config-providers">
+            <summary>其他提供商 · {providers.length} 个（只读）</summary>
+            <p>在本地 <code>.env</code> 的 <code>HIERO_LLM_PROVIDERS</code> 中管理。</p>
+            {providers.length === 0 ? <p>没有配置其他提供商。</p> : <ul>
+              {providers.map((provider) => <li key={provider.name}>
+                <strong>{provider.name}</strong><span>{PROTOCOL_LABELS[provider.protocol] ?? provider.protocol} · {provider.model_count} 个模型</span>
+                <code>{provider.endpoint}</code>
+              </li>)}
+            </ul>}
+      </details>
     </section>
 
     <section className="model-config-block">
-      <h4>提供商管理</h4>
-      <p className="settings-mcp-hint">上面的全局配置使用所选协议。其余提供商在 .env 的 HIERO_LLM_PROVIDERS 中配置，每个可单独选择协议（openai / openai-responses / anthropic / gemini）。</p>
-      <table className="model-config-table">
-          <thead><tr><th>Provider ID</th><th>Base URL</th><th>模型数</th><th>API Mode</th></tr></thead>
-        <tbody>
-          <tr>
-              <td><code>global</code></td>
-            <td><code>{endpoint || '未设置'}</code></td>
-              <td>{modelSettings?.token_count ?? 0} 个密钥</td>
-              <td>{PROTOCOL_LABELS[modelSettings?.protocol ?? 'openai'] ?? modelSettings?.protocol}</td>
-          </tr>
-            {(modelSettings?.providers ?? []).map((provider) => (
-              <tr key={provider.name}>
-                <td><code>{provider.name}</code></td>
-                <td><code>{provider.endpoint}</code></td>
-                <td>{provider.model_count} 个</td>
-                <td title={`protocol: ${provider.protocol}`}>{PROTOCOL_LABELS[provider.protocol] ?? provider.protocol}</td>
-              </tr>
-            ))}
-        </tbody>
-      </table>
-    </section>
-
-    <section className="model-config-block">
-      <h4>模型管理</h4>
-      <label className="settings-field">
-        <span><strong>Model ID</strong><small>默认模型名，例如 auto。上下文长度、最大输出、视觉、温度等参数暂未由后端支持，因此不在这里配置。</small></span>
-        <input value={model} onChange={(event) => { setModel(event.target.value); setDirty(true); }} placeholder="auto" aria-label="Model ID" />
+      <header><span>02</span><div><h4>模型目录</h4><p>直接输入模型 ID，或从网关返回的目录中挑选。</p></div></header>
+      <label className="model-config-field">
+        <strong>默认模型</strong>
+        <input value={model} onChange={(event) => chooseModel(event.target.value)} placeholder="auto" spellCheck={false} />
       </label>
       <div className="model-config-toolbar">
-        <button type="button" className="ghost-button" disabled={modelList.status === 'loading'} onClick={() => onFetchModels({ endpoint, tokens })}>
-          {modelList.status === 'loading' ? '获取中…' : '获取可用模型'}
+        <button type="button" className="ghost-button" disabled={!canFetchCatalog || !!preview.error || !preview.url || modelList.status === 'loading'} onClick={() => { setCatalogCurrent(true); setModelQuery(''); onFetchModels({ endpoint, endpoint_mode: endpointMode, tokens, protocol }); }}>
+          {modelList.status === 'loading' ? '获取中…' : '获取模型目录'}
         </button>
-        <small>使用上方的 Base URL 与 API Key（留空则用已保存的）请求 /models。</small>
+        <small>{endpointMode === 'exact' || protocol === 'anthropic' || protocol === 'gemini' ? '此连接不推导 OpenAI 模型目录，请手动填写模型 ID。' : <>用连接草稿请求 <code>/models</code>。地址或密钥留空会沿用已保存的值；查询不会保存配置，也不验证推理是否可用。</>}</small>
       </div>
-      {modelList.status === 'error' ? <p className="settings-save-status settings-save-error" role="status">获取失败：{modelList.message}</p> : null}
-      {modelList.status === 'ready' ? <table className="model-config-table">
-        <thead><tr><th>Model ID</th><th>Provider ID</th><th>操作</th></tr></thead>
-        <tbody>
-          {modelList.models.length === 0 ? <tr><td colSpan={3}>上游没有返回任何模型。</td></tr> : null}
-          {modelList.models.map((id) => <tr key={id} className={id === model ? 'model-config-current' : undefined}>
-            <td><code>{id}</code></td>
-            <td>openai-compatible</td>
-            <td><button type="button" className="ghost-button" onClick={() => { setModel(id); storeDefaultModel(id); onSave({ endpoint, protocol, model: id, tokens: '', task_models: taskModels }); }}>{id === model ? '当前' : '设为默认'}</button></td>
-          </tr>)}
-        </tbody>
-      </table> : null}
+      {catalog?.status === 'error' && <p className="settings-save-status settings-save-error" role="status">获取失败：{catalog.message}</p>}
+      {catalog?.status === 'ready' && (catalog.models.length === 0 ? <p role="status">网关未返回模型。</p> : <>
+        <label className="model-config-field"><strong>筛选模型目录</strong><input type="search" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} placeholder="按模型 ID 搜索" /></label>
+        <p role="status">{visibleModels.length ? `${visibleModels.length} 个匹配模型` : '没有匹配的模型。'}</p>
+        {visibleModels.length > 0 && <ul className="model-config-catalog" aria-label="可用模型">
+          {visibleModels.map((id) => <li key={id}><code>{id}</code><button type="button" className="ghost-button" disabled={id === model} onClick={() => chooseModel(id)} aria-label={`${id === model ? '已选' : '选择'} ${id}`}>{id === model ? '已选' : '选择'}</button></li>)}
+        </ul>}
+      </>)}
     </section>
 
     <section className="model-config-block">
-      <h4>按任务选择模型</h4>
-      <p className="settings-mcp-hint">留空为自动选择：从 HIERO_LLM_PROVIDERS 配置的模型中按任务类型挑选。选了具体模型则以它为准。</p>
-      {candidates.length === 0 ? <p className="settings-mcp-hint">尚无候选模型。请在 .env 中配置 HIERO_LLM_PROVIDERS，并在上面设置默认模型。</p> : null}
-      {TASK_MODEL_KIND_ORDER.map((kind) => <label className="settings-field" key={kind}>
-        <span><strong>{TASK_MODEL_KIND_TEXT[kind]}</strong></span>
+      <header><span>03</span><div><h4>任务路由</h4><p>自动由运行时按任务挑选，也可以为每类任务指定模型。</p></div></header>
+      {candidates.length === 0 && <p>当前后端没有返回候选模型，可暂时保留自动。</p>}
+      <div className="model-config-routing">{TASK_MODEL_KIND_ORDER.map((kind) => <label className="model-config-field" key={kind}>
+        <strong>{TASK_MODEL_KIND_TEXT[kind]}</strong>
         <select value={taskModels[kind] ?? ''} aria-label={TASK_MODEL_KIND_TEXT[kind]} onChange={(event) => { const value = event.target.value; setTaskModels((current) => ({ ...current, [kind]: value || undefined })); setDirty(true); }}>
           <option value="">自动</option>
+          {taskModels[kind] && !candidates.includes(taskModels[kind]) && <option value={taskModels[kind]}>{taskModels[kind]}（已配置）</option>}
           {candidates.map((id) => <option key={id} value={id}>{id}</option>)}
         </select>
-      </label>)}
+      </label>)}</div>
     </section>
+    </fieldset>
 
-    <div className="settings-form-actions">
-      <button type="submit" className="ghost-button" disabled={!modelSettings || saveState.status === 'saving'}>{saveState.status === 'saving' ? '保存中…' : '保存全局配置'}</button>
+    <footer className="model-config-footer">
       <span className={`settings-save-status settings-save-${saveState.status}`} role="status">{statusText}</span>
-    </div>
+      <button type="button" className="ghost-button" disabled={!dirty || saving || !!preview.error || !supportsEndpointModes} onClick={save}>保存配置</button>
+    </footer>
   </form>;
 }
 
@@ -748,8 +800,6 @@ export function McpServersForm({ config, saveState, onSave }: { config: McpConfi
 
 export type SaveState = { status: 'idle' } | { status: 'saving' } | { status: 'saved'; tokenCount: number } | { status: 'error'; message: string };
 
-type UpdateCheckResult = { ok: boolean; current_version: string; latest_version?: string; update_available?: boolean; message?: string };
-
 /** Lists the folders the runtime may use as a workspace, and lets the user add or remove them. */
 function WorkspaceAllowlistSection(): ReactElement {
   const [roots, setRoots] = useState<string[] | null>(null);
@@ -800,41 +850,34 @@ function WorkspaceAllowlistSection(): ReactElement {
   </div>;
 }
 
-/** Asks the backend to compare the local version with the latest GitHub tag on demand. */
-function UpdateCheckSection(): ReactElement {
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<UpdateCheckResult | null>(null);
+type StorageSettings = { activeDirectory: string; defaultRoot: string; savedRoot: string | null; environmentOverride: boolean };
+export type StorageSettingsState =
+  | { status: 'loading' | 'ready' | 'saving' | 'saved'; settings?: StorageSettings }
+  | { status: 'error' | 'disconnected'; settings?: StorageSettings; message: string };
 
-  const check = () => {
-    setBusy(true);
-    setResult(null);
-    const socket = new WebSocket(RUNTIME_WS_URL);
-    const finish = (value: UpdateCheckResult) => { setResult(value); setBusy(false); socket.close(); };
-    socket.onopen = () => socket.send(JSON.stringify({ type: 'update_check' }));
-    socket.onmessage = (event) => {
-      const message = JSON.parse(String(event.data)) as { type?: string; payload?: UpdateCheckResult };
-      if (message.type === 'UPDATE_STATUS' && message.payload) finish(message.payload);
-    };
-    socket.onerror = () => finish({ ok: false, current_version: '', message: '无法连接到运行时' });
-  };
-
-  return <div className="settings-domain">
-    <h3>版本更新</h3>
-    <div className="settings-row">
-      <span><strong>检查 GitHub 新版本</strong><small>对比本地版本与仓库最新版本标签（需要本机安装 git）。发现新版本时只提示，不会自动更新代码。</small></span>
-      <button type="button" className="ghost-button" onClick={check} disabled={busy}>{busy ? '检查中……' : '检查更新'}</button>
+function StorageSettingsForm({ settings, disabled, onSave }: { settings: StorageSettings; disabled: boolean; onSave: (root: string | null) => void }): ReactElement {
+  const [draft, setDraft] = useState(settings.savedRoot ?? '');
+  const root = draft.trim();
+  return <form className="model-config model-config-block" onSubmit={(event) => { event.preventDefault(); if (!disabled && root && root !== settings.savedRoot) onSave(root); }}>
+    <div className="model-config-field">
+      <strong>当前生效的实例目录</strong>
+      <code>{settings.activeDirectory}</code>
     </div>
-    {result && <p className="chat-empty" role="status">
-      {!result.ok
-        ? `检查失败：${result.message ?? '未知错误'}`
-        : result.update_available
-          ? `发现新版本 v${result.latest_version}（当前 v${result.current_version}）。更新方式：在项目目录执行 git pull 后 npm install 并重新 npm run build。`
-          : `已是最新版本 v${result.current_version}。`}
-    </p>}
-  </div>;
+    <label className="model-config-field">
+      <strong>下次启动的数据根</strong>
+      <small>已保存：<code>{settings.savedRoot ?? `${settings.defaultRoot}（默认）`}</code></small>
+      <input type="text" aria-label="下次启动的数据根" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder={'例如 D:\\HieroData'} disabled={disabled} />
+    </label>
+    {settings.environmentOverride && <p role="note">启动环境中的 <code>HIERO_DATA_ROOT</code> 优先。取消该变量后再重启，才会使用这里的设置。</p>}
+    <p>重启后才切换，不会迁移旧数据，也不会移动浏览器里的聊天。请优先选择源码和业务工作区以外的本地目录。</p>
+    <div className="model-config-toolbar">
+      <button type="submit" className="ghost-button" disabled={disabled || !root || root === settings.savedRoot}>保存，下次启动生效</button>
+      <button type="button" className="ghost-button" onClick={() => onSave(null)} disabled={disabled || settings.savedRoot === null}>恢复默认目录</button>
+    </div>
+  </form>;
 }
 
-export function SettingsPanel({ modelSettings, saveState, onSaveModel, modelList, onFetchModels, mcpConfig, mcpSaveState, onSaveMcp }: { modelSettings: ModelSettings | null; saveState: SaveState; onSaveModel: (input: { endpoint: string; protocol: string; model: string; tokens: string; task_models: Partial<Record<TaskModelKindId, string>> }) => void; modelList: ModelListState; onFetchModels: (input: { endpoint: string; tokens: string }) => void; mcpConfig: McpConfigState | null; mcpSaveState: McpSaveState; onSaveMcp: (servers: McpServerEntry[]) => void }): ReactElement {
+export function SettingsPanel({ modelSettings, saveState, onSaveModel, modelList, onFetchModels, mcpConfig, mcpSaveState, onSaveMcp, storage, onSaveStorage }: { modelSettings: ModelSettings | null; saveState: SaveState; onSaveModel: (input: ModelSettingsDraft) => void; modelList: ModelListState; onFetchModels: (input: ModelCatalogQuery) => void; mcpConfig: McpConfigState | null; mcpSaveState: McpSaveState; onSaveMcp: (servers: McpServerEntry[]) => void; storage: StorageSettingsState; onSaveStorage: (root: string | null) => void }): ReactElement {
   const values = usePreferences((state) => state.values);
   const update = usePreferences((state) => state.update);
   const reset = usePreferences((state) => state.reset);
@@ -856,9 +899,10 @@ export function SettingsPanel({ modelSettings, saveState, onSaveModel, modelList
   const subagentMatches = matches('子代理 委派 subagent 调研 并发 轮数');
   const modelMatches = matches('模型 网关 提供商 endpoint token');
   const mcpMatches = matches('mcp 服务器 工具');
+  const storageMatches = matches('存储 后端 数据根 目录 路径 hiero_data_root');
 
-  const isVisible = (key: SettingsCategoryKey) => searching ? (key === 'subagent' ? subagentMatches : key === 'model' ? modelMatches : key === 'mcp' ? mcpMatches : matchedFields.some((field) => field.domain === SETTINGS_CATEGORIES.find((item) => item.key === key)?.domain)) : category === key;
-  const noResults = searching && matchedFields.length === 0 && !subagentMatches && !modelMatches && !mcpMatches;
+  const isVisible = (key: SettingsCategoryKey) => searching ? (key === 'subagent' ? subagentMatches : key === 'model' ? modelMatches : key === 'mcp' ? mcpMatches : key === 'storage' ? storageMatches : matchedFields.some((field) => field.domain === SETTINGS_CATEGORIES.find((item) => item.key === key)?.domain)) : category === key;
+  const noResults = searching && matchedFields.length === 0 && !subagentMatches && !modelMatches && !mcpMatches && !storageMatches;
 
   const renderFields = (fields: PreferenceField[]) => fields.map((field) => <div className="settings-row" key={field.key}>
     <span><strong>{field.title}</strong><small>{field.description}</small></span>
@@ -913,12 +957,12 @@ export function SettingsPanel({ modelSettings, saveState, onSaveModel, modelList
             <input type="number" value={subagent.resultLimit} min={500} max={20000} step={100} onChange={(event) => updateSubagent('resultLimit', Number(event.target.value))} aria-label="子代理结果长度上限" />
           </label>
           <label className="settings-row">
-            <span><strong>每轮最多子代理调用数</strong><small>模型一次回复中最多同时委派几个子代理（1–4），超出的调用会被拒绝。</small></span>
-            <input type="number" value={subagent.maxConcurrent} min={1} max={4} onChange={(event) => updateSubagent('maxConcurrent', Number(event.target.value))} aria-label="每轮最多子代理调用数" />
+            <span><strong>同时委派上限</strong><small>填 -1 表示不限（默认），也可设为 1–4；席位满时，新委派自动排队。</small></span>
+            <input type="number" value={subagent.maxConcurrent} min={-1} max={4} onChange={(event) => updateSubagent('maxConcurrent', Number(event.target.value))} aria-label="同时委派上限" />
           </label>
           <label className="settings-row">
-            <span><strong>每次聊天最多子代理调用数</strong><small>一次对话请求中子代理总调用次数上限（1–20），防止失控委派。</small></span>
-            <input type="number" value={subagent.maxPerChat} min={1} max={20} onChange={(event) => updateSubagent('maxPerChat', Number(event.target.value))} aria-label="每次聊天最多子代理调用数" />
+            <span><strong>每次聊天最多子代理调用数</strong><small>填 -1 表示不限（默认），也可设为 1–20，限制一次对话请求中的累计委派次数。</small></span>
+            <input type="number" value={subagent.maxPerChat} min={-1} max={20} onChange={(event) => updateSubagent('maxPerChat', Number(event.target.value))} aria-label="每次聊天最多子代理调用数" />
           </label>
           <label className="settings-row">
             <span><strong>主聊天工具轮数上限</strong><small>主聊天单次回复最多连续调用工具的轮数。填 -1 表示不限（默认）；达到有限上限时返回未完成检查点，可以继续。</small></span>
@@ -948,17 +992,24 @@ export function SettingsPanel({ modelSettings, saveState, onSaveModel, modelList
           </label>
           <WorkspaceAllowlistSection />
         </div>}
-        {showCategory('model') && <div className="settings-domain">
+        <div className="settings-domain settings-model-domain" hidden={!showCategory('model')}>
           <h3>模型与网关</h3>
           {modelSettings
             ? <ModelGatewayForm modelSettings={modelSettings} saveState={saveState} onSave={onSaveModel} modelList={modelList} onFetchModels={onFetchModels} />
             : <p className="chat-empty">正在读取后端配置……</p>}
-        </div>}
+        </div>
         {showCategory('mcp') && <div className="settings-domain">
           <h3>MCP 服务器</h3>
           <McpServersForm config={mcpConfig} saveState={mcpSaveState} onSave={onSaveMcp} />
         </div>}
-        <UpdateCheckSection />
+        <div className="settings-domain settings-model-domain" hidden={!showCategory('storage')}>
+          <h3>存储</h3>
+          {storage.settings && <StorageSettingsForm key={storage.settings.savedRoot ?? ''} settings={storage.settings} disabled={storage.status === 'saving' || storage.status === 'disconnected'} onSave={onSaveStorage} />}
+          {storage.status === 'loading' && <p role="status">正在读取存储设置……</p>}
+          {storage.status === 'saving' && <p role="status">正在保存……</p>}
+          {storage.status === 'saved' && <p className="settings-save-saved" role="status">{storage.settings?.environmentOverride ? '设置已保存，取消环境变量覆盖后重启生效。' : '设置已保存，重启后生效。'}</p>}
+          {'message' in storage && <div className="settings-save-error" role="alert">{storage.message}</div>}
+        </div>
       </div>
     </div>
   </section>;

@@ -8,10 +8,8 @@ export const SUBAGENT_RESULT_LIMIT = 4_000;
 export const SUBAGENT_LIMITS = {
   maxTurns: { min: 1, max: 10, default: SUBAGENT_MAX_TURNS },
   resultLimit: { min: 500, max: 20_000, default: SUBAGENT_RESULT_LIMIT },
-  /** Sub-agent calls executed from one model turn. Extra calls in the same turn are rejected. */
-  maxConcurrent: { min: 1, max: 4, default: 2 },
-  /** Sub-agent calls allowed across one chat request. Prevents runaway delegation. */
-  maxPerChat: { min: 1, max: 20, default: 6 },
+  maxConcurrent: { min: 1, max: 4, default: -1 },
+  maxPerChat: { min: 1, max: 20, default: -1 },
 } as const;
 
 export interface SubagentSettings {
@@ -27,7 +25,7 @@ export function normalizeSubagentSettings(raw: unknown): SubagentSettings {
   const record = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
   const clamp = (value: unknown, limit: { min: number; max: number; default: number }): number => {
     const numeric = typeof value === 'number' ? value : Number(value);
-    if (!Number.isFinite(numeric)) return limit.default;
+    if (!Number.isFinite(numeric) || numeric === limit.default) return limit.default;
     return Math.min(limit.max, Math.max(limit.min, Math.round(numeric)));
   };
   return {
@@ -40,17 +38,18 @@ export function normalizeSubagentSettings(raw: unknown): SubagentSettings {
 }
 
 /**
- * Decides whether one more sub-agent call may run. `delegatedThisTurn` counts calls already made in the current model turn,
+ * Decides whether one more sub-agent call may run. `concurrent` counts active background calls and this turn's accepted calls,
  * `delegatedChatTotal` counts calls made across the whole chat request.
  */
-export function canDelegate(limits: Pick<SubagentSettings, 'maxConcurrent' | 'maxPerChat'>, delegatedThisTurn: number, delegatedChatTotal: number): boolean {
-  return delegatedThisTurn < limits.maxConcurrent && delegatedChatTotal < limits.maxPerChat;
+export function canDelegate(limits: Pick<SubagentSettings, 'maxConcurrent' | 'maxPerChat'>, concurrent: number, delegatedChatTotal: number): boolean {
+  return (limits.maxConcurrent === -1 || concurrent < limits.maxConcurrent)
+    && (limits.maxPerChat === -1 || delegatedChatTotal < limits.maxPerChat);
 }
 
 /** Optional structured fields a parent can attach to a delegation so the sub-agent knows what "done" means. */
-const DELEGATE_BRIEF_PROPERTIES = {
+export const DELEGATE_BRIEF_PROPERTIES = {
   goal: { type: 'string', description: 'Optional one-sentence goal. Appears at the top of the sub-agent brief.' },
-  paths: { type: 'array', items: { type: 'string' }, description: 'Optional workspace paths the sub-agent is expected to touch or read.' },
+  paths: { type: 'array', items: { type: 'string' }, description: 'Relevant workspace paths to inspect or, in a write task, edit. This list is brief context, not a permission grant.' },
   constraints: { type: 'array', items: { type: 'string' }, description: 'Optional rules the sub-agent must respect, such as what not to change.' },
   acceptance: { type: 'array', items: { type: 'string' }, description: 'Optional checks that define completion, such as a test command or an observable result.' },
 };
@@ -78,8 +77,8 @@ export const DELEGATE_READ_TOOL_DEFINITION: ModelToolDefinition = {
   type: 'function',
   function: {
     name: 'delegate_read',
-    description: 'Hand a self-contained research question to a read-only sub-agent. It can only use read_file, list_dir and memory_recall, and returns a short summary. Use it for broad exploration that would otherwise fill your context.',
-    parameters: { type: 'object', additionalProperties: false, properties: { task: { type: 'string', description: 'The question or exploration goal, self-contained.' }, ...DELEGATE_BRIEF_PROPERTIES }, required: ['task'] },
+    description: 'Hand a self-contained research question to a read-only sub-agent. It can use read_file, list_dir, find_files, search_files and memory_recall, and returns a short summary. Use it for broad exploration that would otherwise fill your context.',
+    parameters: { type: 'object', additionalProperties: false, properties: { task: { type: 'string', description: 'Self-contained question with the context and evidence needed in the summary. Do not ask for edits or further delegation.' }, ...DELEGATE_BRIEF_PROPERTIES }, required: ['task'] },
   },
 };
 
@@ -87,8 +86,8 @@ export const DELEGATE_WRITE_TOOL_DEFINITION: ModelToolDefinition = {
   type: 'function',
   function: {
     name: 'delegate_write',
-    description: 'Hand a self-contained file-editing task to a sub-agent. It can read and write workspace files (write_file needs user approval in strict mode) and returns a short summary. It cannot change memory or delegate further.',
-    parameters: { type: 'object', additionalProperties: false, properties: { task: { type: 'string', description: 'The editing goal, self-contained, including target file paths.' }, ...DELEGATE_BRIEF_PROPERTIES }, required: ['task'] },
+    description: 'Delegate a bounded workspace edit and its checks. File edits and shell checks remain subject to the current approval policy. Returns a summary; it cannot change memory or delegate further.',
+    parameters: { type: 'object', additionalProperties: false, properties: { task: { type: 'string', description: 'Self-contained editing goal: target paths, intended changes, and what to preserve.' }, ...DELEGATE_BRIEF_PROPERTIES }, required: ['task'] },
   },
 };
 
@@ -102,7 +101,7 @@ export const DELEGATE_TASK_TOOL_DEFINITION: ModelToolDefinition = {
       additionalProperties: false,
       properties: {
         task: { type: 'string', description: 'The goal, self-contained, including any paths or identifiers it needs.' },
-        tools: { type: 'string', description: 'Optional capability query used to find external tools for the sub-agent. Omit it to use workspace tools only.' },
+        tools: { type: 'string', description: 'Optional short capability query to discover matching external tools, not a tool list or a permission grant. Omit if built-in sub-agent tools suffice.' },
         ...DELEGATE_BRIEF_PROPERTIES,
       },
       required: ['task'],
@@ -161,7 +160,7 @@ export interface SubagentRunReport {
   tokensUsed: number;
 }
 
-const WRITE_TOOLS = new Set(['write_file', 'edit_file']);
+const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'create_file', 'apply_patch']);
 
 /**
  * Runs a bounded read-only ReAct loop with its own message history and returns a structured report,

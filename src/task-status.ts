@@ -21,8 +21,8 @@ export function hasUnwrittenCode(content: string, writeCount: number): boolean {
 
 export interface TaskStatusInput {
   execution: ExecutionStatus;
-  /** Result of the `cmd:` acceptance checks; undefined when none were run. */
-  verified?: boolean | undefined;
+  /** Result of the `cmd:` acceptance checks; null or undefined when there are none. */
+  verified?: boolean | null | undefined;
   /** Short description of what was produced, shown on the 已完成 line. */
   produced?: string | undefined;
   /** Reason shown on the 未完成 line when execution is incomplete. */
@@ -31,7 +31,7 @@ export interface TaskStatusInput {
 
 /** Builds the status pair and the fixed summary. A failed or cancelled run never reports as completed. */
 export function buildTaskStatus(input: TaskStatusInput): TaskStatus {
-  const verification: VerificationStatus = input.verified === undefined ? 'not_run' : input.verified ? 'passed' : 'failed';
+  const verification: VerificationStatus = input.verified === true ? 'passed' : input.verified === false ? 'failed' : 'not_run';
   const finished = input.execution === 'completed';
   const summary = [
     `已完成：${finished ? input.produced ?? '回复已生成' : '无'}`,

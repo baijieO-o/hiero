@@ -1,7 +1,7 @@
 import { RUNTIME_WS_URL } from './runtime-url';
 import type { RuntimeSocketMessage } from './runtime-socket';
 
-export type SkillScope = 'project' | 'user' | 'agents' | 'codex';
+export type SkillScope = 'project' | 'user' | 'copilot' | 'agents' | 'codex';
 export type MemoryScope = 'global' | 'project';
 
 export type WorkspaceRequestBody = { workspace?: string } & (

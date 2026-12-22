@@ -35,8 +35,7 @@ const renderer = {
       return `<pre><code class="language-${language}">${escapeHtml(text)}</code></pre>\n`;
     }
     const label = language || 'text';
-    const known = language && hljs.getLanguage(language);
-    const highlighted = known ? hljs.highlight(text, { language }).value : escapeHtml(text);
+    const highlighted = highlightCode(text, language);
     const langClass = language ? ` class="language-${escapeHtml(language)} hljs"` : '';
     const lineCount = text.split('\n').length;
     const collapsible = lineCount > CODE_COLLAPSE_LINES;
@@ -76,6 +75,10 @@ marked.use({ renderer, extensions: [cjkBold] });
 
 function escapeHtml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+export function highlightCode(text: string, language: string): string {
+  return language && hljs.getLanguage(language) ? hljs.highlight(text, { language }).value : escapeHtml(text);
 }
 
 function renderTex(tex: string, displayMode: boolean): string {

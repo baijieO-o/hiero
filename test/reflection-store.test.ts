@@ -4,16 +4,20 @@ import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { appendReflection, formatReflectionContext, listReflections } from '../src/reflection-store.js';
+import { instanceWorkspaceDataDir } from '../src/instance-data.js';
 
 async function withWorkspace(run: (workspace: string) => Promise<void>): Promise<void> {
   const workspace = await mkdtemp(join(tmpdir(), 'hiero-reflection-'));
-  try { await run(workspace); } finally { await rm(workspace, { recursive: true, force: true }); }
+  try { await run(workspace); } finally {
+    await rm(instanceWorkspaceDataDir(workspace), { recursive: true, force: true });
+    await rm(workspace, { recursive: true, force: true });
+  }
 }
 
 test('reflection store persists attempts as JSONL and truncates long summaries', () => withWorkspace(async (workspace) => {
   await appendReflection(workspace, 'task-1', 1, 'first failure');
   await appendReflection(workspace, 'task-1', 2, 'x'.repeat(2000));
-  const raw = await readFile(join(workspace, '.hiero', 'reflections.jsonl'), 'utf8');
+  const raw = await readFile(join(instanceWorkspaceDataDir(workspace), 'reflections.jsonl'), 'utf8');
   assert.equal(raw.trim().split('\n').length, 2);
   const cases = await listReflections(workspace);
   assert.equal(cases[0]?.failure_summary, 'first failure');
@@ -23,8 +27,9 @@ test('reflection store persists attempts as JSONL and truncates long summaries',
 
 test('reflection store skips empty summaries and corrupt lines', () => withWorkspace(async (workspace) => {
   await appendReflection(workspace, 'task-1', 1, '   ');
-  await mkdir(join(workspace, '.hiero'), { recursive: true });
-  await writeFile(join(workspace, '.hiero', 'reflections.jsonl'), '{bad json\n' + JSON.stringify({ saved_at: 't', task_id: 'task-2', attempt: 1, failure_summary: 'kept' }) + '\n', 'utf8');
+  const data = instanceWorkspaceDataDir(workspace);
+  await mkdir(data, { recursive: true });
+  await writeFile(join(data, 'reflections.jsonl'), '{bad json\n' + JSON.stringify({ saved_at: 't', task_id: 'task-2', attempt: 1, failure_summary: 'kept' }) + '\n', 'utf8');
   const cases = await listReflections(workspace);
   assert.deepEqual(cases.map((item) => item.failure_summary), ['kept']);
 }));

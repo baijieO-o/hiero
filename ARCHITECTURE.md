@@ -1,7 +1,14 @@
 # Hiero 终局架构
 
 版本：v2.0
-状态：目标架构。实现状态以代码与 [HANDOFF.md](./HANDOFF.md) 为准。
+状态：目标架构。已实现能力和使用边界见 [功能说明](./docs/FEATURES.md) 与 [README](./README.md)。
+
+### 零号目录职责与分发边界
+
+- `src/` 是 Node 后端：`server.ts` 启动服务，`runtime-server.ts` 管 WebSocket，`hiero-runtime.ts` 接聊天和任务；`agent-workflow`、`agent-executor`、`state-machine`、`plan-dag`、`verification` 管计划到验收。`model-*`、`llm-env` 管模型调用和配置；`chat-tool-*`、`tool-gateway`、`permission-policy`、`approval-broker` 管工具调用与权限；`capability-*`、`skill-*`、`mcp-*`、`hot-plug-*` 管能力接入。`organization-*` 和 `collaboration` 是组织策略、调度、资源绑定与回放，`read-only-subagent` 是普通聊天的只读子代理。`instance-data` 和各 `*-store` 管实例持久化，`workspace-*`、`worktree`、`git-service` 管项目边界和 Git。
+- `frontend/src/` 是工作台：`main.tsx` 和 `App.tsx` 负责启动、布局和会话，`runtime-*` 连后端，各 `*-panel` 展示资源、运行和历史，`settings*`、`permission-mode`、`*-dialog` 负责设置和审批。`frontend/public/` 是随包发布的静态资源。前端会在构建时读取 README、架构、功能和开发指南，不能当成过期资料删除。
+- `test/` 是回归与验收入口；`examples/` 是自定义工具、动态组织和真实 API 示例，不是默认业务角色。`docs/` 保存规范、操作说明与样例配置。根目录的 `start.bat` 是唯一的 Windows 批处理入口；Vite 开发和本地模型配置不需要独立批处理。分发范围按 README 的净副本清单。
+- `.git/` 归版本管理；`dist/`、`node_modules/` 及前端同名目录可重建，不进入净副本；实例用过的 `.env`、`.env.bak`、`.hiero/`、`.agent/` 和日志同样不进入净副本。不是所有 `.hiero/` 项都是垃圾：项目配置、MCP、开关、长回复和工作树可能在其中，不批量清除。聊天正文、后端轨迹和诊断日志分别存在哪、哪些位置可以改，见 [README 的数据边界](./README.md#零号实例的数据边界)。
 
 ## 1. 定位
 
@@ -24,7 +31,7 @@ Hiero 是个人使用的、开源的、本地优先的 Agent 工作台。它是�
 
 ### 3.1 交互域（前端驾驶舱）
 
-技术：React + Vite + Tailwind + Zustand，Dockview 面板化布局。桌面化形态（Electron 或 Tauri）待定。
+技术：React + Vite + Tailwind + Zustand，Dockview 面板化布局。零号使用本地 Web 工作台，不提供桌面壳。
 
 - **面板工作台。** 所有功能为面板，支持拖拽、停靠、缩放，布局可保存并命名（如"开发""审查"）。
 - **任务启动面板。** 输入框加四个选择器：模型、权限级别、工作区绑定、上下文模式（流式 / 持久化 Markdown）。

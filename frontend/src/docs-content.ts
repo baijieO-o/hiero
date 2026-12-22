@@ -1,22 +1,12 @@
 import type { DocEntry } from './docs-model';
 import { ERROR_DOCS } from './error-code-docs';
-
-// Repo docs are read at build time, so the in-app docs never drift from the files.
-// HANDOFF.md (development history) and .hiero/ (session records) are deliberately not listed.
-const repoDocs = import.meta.glob(['../../README.md', '../../docs/*.md', '../../ARCHITECTURE.md'], {
-  query: '?raw',
-  import: 'default',
-  eager: true,
-}) as Record<string, string>;
+import readme from '../../README.md?raw';
+import architecture from '../../ARCHITECTURE.md?raw';
+import features from '../../docs/FEATURES.md?raw';
+import developing from '../../docs/DEVELOPING.md?raw';
 
 // ARCHITECTURE.md sections 11 (open decisions) and 12 (external analysis under review) are internal working notes.
 const ARCHITECTURE_PUBLIC_END = '\n## 11. 待决策';
-
-function sourceOf(path: string): string {
-  const key = Object.keys(repoDocs).find((k) => k.endsWith(path));
-  if (!key) throw new Error(`Doc source not bundled: ${path}`);
-  return repoDocs[key];
-}
 
 /** README contains the maintainer's personal contact line, which is not shipped in the in-app copy. */
 function stripPrivateLines(source: string): string {
@@ -24,9 +14,8 @@ function stripPrivateLines(source: string): string {
 }
 
 function architectureSource(): string {
-  const full = sourceOf('ARCHITECTURE.md');
-  const cut = full.indexOf(ARCHITECTURE_PUBLIC_END);
-  return cut >= 0 ? full.slice(0, cut).trimEnd() + '\n' : full;
+  const cut = architecture.indexOf(ARCHITECTURE_PUBLIC_END);
+  return cut >= 0 ? architecture.slice(0, cut).trimEnd() + '\n' : architecture;
 }
 
 function errorCodeSource(): string {
@@ -43,9 +32,9 @@ function errorCodeSource(): string {
 }
 
 export const DOC_ENTRIES: DocEntry[] = [
-  { id: 'readme', title: '项目概览', category: 'guide', source: stripPrivateLines(sourceOf('README.md')) },
-  { id: 'features', title: '功能说明', category: 'guide', source: sourceOf('docs/FEATURES.md') },
+  { id: 'readme', title: '项目概览', category: 'guide', source: stripPrivateLines(readme) },
+  { id: 'features', title: '功能说明', category: 'guide', source: features },
   { id: 'errors', title: '错误码', category: 'reference', source: errorCodeSource() },
-  { id: 'developing', title: '二次开发指南', category: 'develop', source: sourceOf('docs/DEVELOPING.md') },
+  { id: 'developing', title: '二次开发指南', category: 'develop', source: developing },
   { id: 'architecture', title: '架构设计', category: 'architecture', source: architectureSource() },
 ];

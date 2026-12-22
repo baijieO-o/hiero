@@ -83,8 +83,9 @@ test('resuming replays completed tool calls from evidence instead of running the
   const second = { runs: 0 };
   const resumedGateway = scripted([callsResponse(['a', 'b']), { model: 'mock', token_id: 't', content: 'done' } as unknown as ModelResponse]);
   const result = await new AgentExecutor(resumedGateway, countingTools(second), 5).exec(task, 'goal', [], { resume: latest });
-  assert.equal(second.runs, 1, 'only the call that never completed should run');
-  assert.equal(result.evidence.length, 2);
+  assert.equal(second.runs, 0, 'neither the completed call nor the interrupted call should run');
+  assert.equal(result.evidence.length, 1);
+  assert.match(result.messages.at(-1)?.content ?? '', /interrupted before it returned and was not re-run/);
   assert.equal(result.response.content, 'done');
 });
 

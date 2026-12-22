@@ -1,0 +1,9 @@
+{
+  "seats": [
+    { "id": "council", "job": "coordinate" },
+    { "id": "field-desk", "job": "author", "parent": "council", "dynamic": true },
+    { "id": "archives", "job": "extract", "parent": "field-desk" },
+    { "id": "peer-desk", "job": "coordinate", "parent": "council" },
+    { "id": "auditor", "job": "review", "parent": "peer-desk" }
+  ]
+}

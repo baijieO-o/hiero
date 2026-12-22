@@ -1,11 +1,12 @@
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { instanceDataDir } from './instance-data.js';
 
-export type SkillScope = 'project' | 'user' | 'agents' | 'codex';
+export type SkillScope = 'project' | 'user' | 'copilot' | 'agents' | 'codex';
 
 // Priority order: earlier scopes win when the same skill name appears in several directories.
-const SCOPES: readonly SkillScope[] = ['project', 'user', 'agents', 'codex'];
+const SCOPES: readonly SkillScope[] = ['project', 'user', 'copilot', 'agents', 'codex'];
 
 export interface SkillRecord {
   id: string;
@@ -21,9 +22,8 @@ const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function scopeRoot(scope: SkillScope, workspacePath: string): string {
   if (scope === 'project') return join(workspacePath, '.agent', 'skills');
-  if (scope === 'agents') return join(homedir(), '.agents', 'skills');
-  if (scope === 'codex') return join(homedir(), '.codex', 'skills');
-  return join(homedir(), '.copilot', 'skills');
+  if (scope === 'user') return join(instanceDataDir(), 'skills');
+  return join(homedir(), `.${scope}`, 'skills');
 }
 
 function assertName(name: string): void {
@@ -32,6 +32,19 @@ function assertName(name: string): void {
 
 function assertScope(scope: unknown): asserts scope is SkillScope {
   if (!SCOPES.includes(scope as SkillScope)) throw new Error(`未知技能范围：${String(scope)}`);
+}
+
+function isWritableScope(scope: SkillScope): boolean {
+  return scope === 'project' || scope === 'user';
+}
+
+function isEnabledScope(scope: SkillScope): boolean {
+  return isWritableScope(scope) || process.env.HIERO_SHARED_SKILLS === '1';
+}
+
+export function assertWritableSkillScope(scope: SkillScope): void {
+  assertScope(scope);
+  if (!isWritableScope(scope)) throw new Error(`外部技能来源为只读：${scope}`);
 }
 
 function extractDescription(content: string): string {
@@ -54,6 +67,7 @@ function extractDescription(content: string): string {
 export async function listSkills(workspacePath: string, options: { dedupe?: boolean } = {}): Promise<SkillRecord[]> {
   const records: SkillRecord[] = [];
   for (const scope of SCOPES) {
+    if (!isEnabledScope(scope)) continue;
     const root = scopeRoot(scope, workspacePath);
     let entries;
     try { entries = await readdir(root, { withFileTypes: true }); } catch { continue; }
@@ -80,6 +94,7 @@ export async function listSkills(workspacePath: string, options: { dedupe?: bool
 
 export async function readSkill(workspacePath: string, scope: SkillScope, name: string): Promise<{ record: SkillRecord; content: string }> {
   assertScope(scope);
+  if (!isEnabledScope(scope)) throw new Error(`外部技能来源未开启：${scope}。请设置 HIERO_SHARED_SKILLS=1。`);
   assertName(name);
   const path = join(scopeRoot(scope, workspacePath), name, SKILL_FILE);
   const content = await readFile(path, 'utf8');
@@ -88,7 +103,7 @@ export async function readSkill(workspacePath: string, scope: SkillScope, name: 
 }
 
 export async function saveSkill(workspacePath: string, scope: SkillScope, name: string, content: string): Promise<SkillRecord> {
-  assertScope(scope);
+  assertWritableSkillScope(scope);
   assertName(name);
   const dir = join(scopeRoot(scope, workspacePath), name);
   await mkdir(dir, { recursive: true });
@@ -97,7 +112,7 @@ export async function saveSkill(workspacePath: string, scope: SkillScope, name: 
 }
 
 export async function deleteSkill(workspacePath: string, scope: SkillScope, name: string): Promise<void> {
-  assertScope(scope);
+  assertWritableSkillScope(scope);
   assertName(name);
   await rm(join(scopeRoot(scope, workspacePath), name), { recursive: true, force: true });
 }

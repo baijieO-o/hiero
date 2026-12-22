@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { HandoffDocument } from './contracts.js';
 import { error } from './contracts.js';
+import { instanceWorkspaceDataDir } from './instance-data.js';
 
 export class ContextManager {
   public constructor(private readonly workspacePath: string, private readonly threshold = 0.8) {
@@ -14,7 +15,7 @@ export class ContextManager {
   }
 
   public async save(document: HandoffDocument): Promise<string> {
-    const directory = join(this.workspacePath, '.hiero');
+    const directory = instanceWorkspaceDataDir(this.workspacePath);
     await mkdir(directory, { recursive: true });
     const path = join(directory, 'handoff.json');
     await writeFile(path, `${JSON.stringify(document, null, 2)}\n`, 'utf8');
@@ -23,7 +24,7 @@ export class ContextManager {
 
   public async load(): Promise<HandoffDocument> {
     try {
-      const raw: unknown = JSON.parse(await readFile(join(this.workspacePath, '.hiero', 'handoff.json'), 'utf8'));
+      const raw: unknown = JSON.parse(await readFile(join(instanceWorkspaceDataDir(this.workspacePath), 'handoff.json'), 'utf8'));
       if (!isHandoffDocument(raw)) throw new Error('schema validation failed');
       return raw;
     } catch (cause) {

@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createServer, type Server, type ServerResponse } from 'node:http';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HieroRuntime } from '../src/hiero-runtime.js';
@@ -52,23 +52,38 @@ async function runScheduled(
   const previousCwd = process.cwd();
   const previousEnv = { endpoint: process.env.HIERO_LLM_ENDPOINT, tokens: process.env.HIERO_LLM_TOKENS };
   let result: { status?: string; summary?: string } | undefined;
-  await withScriptedModel(script, async (endpoint) => {
-    process.env.HIERO_LLM_ENDPOINT = endpoint;
-    process.env.HIERO_LLM_TOKENS = 'test-token';
-    process.chdir(workDir);
-    const runtime = new HieroRuntime(0);
-    if (options.wallClockMs !== undefined) runtime.scheduledWallClockMs = options.wallClockMs;
-    try {
-      result = await runtime.runScheduledTask('check the seed file', options.acceptance);
-    } finally {
-      await runtime.close();
-      process.chdir(previousCwd);
-      process.env.HIERO_LLM_ENDPOINT = previousEnv.endpoint;
-      process.env.HIERO_LLM_TOKENS = previousEnv.tokens;
-    }
-  });
+  try {
+    await withScriptedModel(script, async (endpoint) => {
+      process.env.HIERO_LLM_ENDPOINT = endpoint;
+      process.env.HIERO_LLM_TOKENS = 'test-token';
+      process.chdir(workDir);
+      try {
+        const runtime = new HieroRuntime(0, join(workDir, 'state.db'), join(workDir, 'schedules.json'), join(workDir, 'processes.json'));
+        if (options.wallClockMs !== undefined) runtime.scheduledWallClockMs = options.wallClockMs;
+        try {
+          result = await runtime.runScheduledTask('check the seed file', options.acceptance);
+        } finally {
+          await runtime.close();
+        }
+      } finally {
+        process.chdir(previousCwd);
+        if (previousEnv.endpoint === undefined) delete process.env.HIERO_LLM_ENDPOINT;
+        else process.env.HIERO_LLM_ENDPOINT = previousEnv.endpoint;
+        if (previousEnv.tokens === undefined) delete process.env.HIERO_LLM_TOKENS;
+        else process.env.HIERO_LLM_TOKENS = previousEnv.tokens;
+      }
+    });
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
   return result ?? {};
 }
+
+test('scheduled run without command criteria completes with an unverified report', async () => {
+  const result = await runScheduled([{ kind: 'text', content: 'Inspect the fixture' }, { kind: 'text', content: 'Inspection finished' }], { acceptance: [] });
+  assert.equal(result.status, 'completed');
+  assert.match(result.summary ?? '', /^未验收：.*\n\nInspection finished$/);
+});
 
 test('scheduled run whose model call hangs is cut off by the wall-clock limit and recorded as failed', async () => {
   const started = Date.now();

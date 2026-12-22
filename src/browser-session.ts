@@ -17,7 +17,7 @@ const MAX_EXTRACT_CHARS = 20_000;
 interface BrowserSessionOptions {
   /** CDP endpoint for a headless engine such as Lightpanda, for example http://127.0.0.1:9222. */
   headlessCdpUrl?: string | undefined;
-  /** CDP endpoint of the Electron desktop shell. Its webview pages are the "shared" browser. */
+  /** CDP endpoint of an explicitly configured external browser. */
   sharedCdpUrl?: string | undefined;
 }
 
@@ -31,6 +31,13 @@ export class BrowserSessions {
 
   constructor(private readonly options: BrowserSessionOptions = {}) {}
 
+  static fromEnvironment(env: NodeJS.ProcessEnv = process.env): BrowserSessions {
+    return new BrowserSessions({
+      headlessCdpUrl: env.HIERO_HEADLESS_CDP_URL?.trim() || undefined,
+      sharedCdpUrl: env.HIERO_SHARED_CDP_URL?.trim() || undefined,
+    });
+  }
+
   setAgentPaused(paused: boolean): void {
     this.agentPaused = paused;
   }
@@ -40,7 +47,7 @@ export class BrowserSessions {
   }
 
   private assertCanAct(mode: BrowserMode): void {
-    if (mode === 'shared' && this.agentPaused) throw new Error('智能体已暂停，无法在共享浏览器中操作。请在浏览器面板中恢复智能体后重试。');
+    if (mode === 'shared' && this.agentPaused) throw new Error('智能体已暂停，无法在共享浏览器中操作。请恢复共享浏览器控制后重试。');
   }
 
   private async browserFor(mode: BrowserMode): Promise<Browser> {
@@ -49,7 +56,7 @@ export class BrowserSessions {
     const launching = (async () => {
       const { chromium } = await import('playwright-core');
       if (mode === 'shared') {
-        if (!this.options.sharedCdpUrl) throw new Error('共享浏览器未配置：请设置 HIERO_SHARED_CDP_URL，或使用桌面版（npm run desktop）。');
+        if (!this.options.sharedCdpUrl) throw new Error('共享浏览器未配置：请为当前实例显式设置 HIERO_SHARED_CDP_URL。');
         return chromium.connectOverCDP(this.options.sharedCdpUrl);
       }
       if (mode === 'headless' && this.options.headlessCdpUrl) {
@@ -62,11 +69,11 @@ export class BrowserSessions {
     return launching;
   }
 
-  /** Shared mode attaches to the webview page the user is viewing instead of creating a new one. */
+  /** Shared mode uses an existing page in the configured browser instead of creating one. */
   private async sharedPageFor(browser: Browser): Promise<Page> {
     const pages = browser.contexts().flatMap((context) => context.pages()).filter((page) => !page.isClosed() && /^https?:/i.test(page.url()));
     const page = pages.at(-1);
-    if (!page) throw new Error('共享浏览器中没有已打开的页面，请先在浏览器面板中打开一个网址。');
+    if (!page) throw new Error('共享浏览器中没有已打开的页面，请先在指定的外部浏览器中打开一个网址。');
     this.pages.set('shared', page);
     return page;
   }

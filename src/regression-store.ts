@@ -1,6 +1,7 @@
 import { mkdir, readFile, appendFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { FailureKind } from './error-parser.js';
+import { instanceWorkspaceDataDir } from './instance-data.js';
 
 const REGRESSION_FILE = 'regressions.jsonl';
 export const REGRESSION_LOAD_LIMIT = 10;
@@ -15,14 +16,14 @@ export interface RegressionCase {
 }
 
 function regressionPath(workspacePath: string): string {
-  return join(workspacePath, '.hiero', REGRESSION_FILE);
+  return join(instanceWorkspaceDataDir(workspacePath), REGRESSION_FILE);
 }
 
-/** Appends failed verification commands to `.hiero/regressions.jsonl`. Passing checks are ignored. */
+/** Appends failed verification commands. Passing checks are ignored. */
 export async function appendRegressionCases(workspacePath: string, taskId: string, cases: Array<Omit<RegressionCase, 'saved_at' | 'task_id'>>): Promise<void> {
   if (cases.length === 0) return;
   const path = regressionPath(workspacePath);
-  await mkdir(join(path, '..'), { recursive: true });
+  await mkdir(dirname(path), { recursive: true });
   const savedAt = new Date().toISOString();
   const lines = cases.map((item) => JSON.stringify({ saved_at: savedAt, task_id: taskId, ...item }) + '\n').join('');
   await appendFile(path, lines, 'utf8');

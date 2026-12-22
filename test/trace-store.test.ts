@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { appendChatTrace, listChatTraces } from '../src/trace-store.js';
+import { instanceWorkspaceDataDir } from '../src/instance-data.js';
 
-test('chat traces are appended to the workspace and read back oldest first', async () => {
+test('chat traces are appended to the workspace history and read back oldest first', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hiero-trace-'));
   try {
     assert.deepEqual(await listChatTraces(dir), []);
@@ -15,6 +16,7 @@ test('chat traces are appended to the workspace and read back oldest first', asy
     assert.deepEqual(traces.map((trace) => trace.request_id), ['req-1', 'req-2']);
     assert.equal(traces[1]?.events[0]?.kind, 'error');
   } finally {
+    await rm(instanceWorkspaceDataDir(dir), { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -29,6 +31,7 @@ test('listChatTraces keeps only the most recent entries and skips empty timeline
     const traces = await listChatTraces(dir, 2);
     assert.deepEqual(traces.map((trace) => trace.request_id), ['req-2', 'req-3']);
   } finally {
+    await rm(instanceWorkspaceDataDir(dir), { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true });
   }
 });

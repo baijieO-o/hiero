@@ -1,4 +1,5 @@
 import { createServer, type Server as HttpServer } from 'node:http';
+import { once } from 'node:events';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { ErrorRecord, HandoffDocument } from './contracts.js';
 import { AgentStateMachine, type AgentState, type StateTransition } from './state-machine.js';
@@ -13,13 +14,17 @@ import type { ContextUsageBreakdown } from './context-usage.js';
 import type { UsageStats } from './usage-stats.js';
 import type { McpServerEntry } from './mcp-config.js';
 import type { McpServerStatus } from './mcp-client.js';
-import type { PlugStatus } from './hot-plug.js';
-import type { SnowdomeResidentConfig } from './snowdome-config.js';
 import { isAllowedOrigin, isLoopbackAddress } from './ws-guard.js';
 import { SystemStatsSampler, type SystemStats } from './system-stats.js';
 import type { ScheduledTask } from './scheduled-tasks.js';
 import type { ApprovalRequest } from './approval-broker.js';
 import type { AskUserRequest } from './ask-user-broker.js';
+import type { KnowledgeAnswerResult, KnowledgeResult } from './knowledge-protocol.js';
+import { KnowledgeStore } from './knowledge-store.js';
+import { handleKnowledgeRequest } from './knowledge-workbench.js';
+import { checkOrganization, validateOrganization } from './organization-check.js';
+import { MAX_ORGANIZATION_JSON_BYTES, type OrganizationCheckReply } from './organization-check-protocol.js';
+import type { instanceStorageSettings } from './instance-data.js';
 export type RuntimeEvent =
   | { type: 'SYSTEM_STATS'; payload: SystemStats & { timestamp: string } }
   | { type: 'STATE_CHANGE'; payload: { node: AgentState; status: 'running' | 'completed' } }
@@ -39,16 +44,21 @@ export type RuntimeEvent =
   | { type: 'REWIND_RESULT'; payload: { restored: string[]; skipped: string[] } }
   | { type: 'EXTENSION_READY'; payload: { request_id: string; plugin_path: string; mcp_config_path: string } }
   | { type: 'ERROR'; payload: ErrorRecord }
-  | { type: 'AGENT_NOTICE'; payload: { source: string; text: string; at: string } }
   | { type: 'CHAT_DELTA'; payload: { request_id: string; text: string } }
   | { type: 'CHAT_RUN_STATUS'; payload: { request_id: string; status: 'running' | 'waiting_approval' } }
   | { type: 'CHAT_RESET'; payload: { request_id: string } }
   | { type: 'CHAT_TOOL'; payload: { request_id: string; name: string; arguments: string; result: string } }
+  | { type: 'CHAT_AGENT_RESULT'; payload: { request_id: string; id: string; result: unknown } }
   | { type: 'CHAT_REPLY'; payload: { request_id: string; content: string; model: string; saved_path?: string; usage?: { input_tokens: number; output_tokens: number; calls: number; duration_ms: number }; status?: TaskStatus; verification?: VerificationResult | undefined } }
   | { type: 'CHAT_ERROR'; payload: { request_id: string; code: string; message: string } }
   | { type: 'CHAT_TRACE'; payload: { request_id: string; events: ChatTraceEvent[] } }
   | { type: 'CHAT_TRACE_HISTORY'; payload: { workspace: string; traces: StoredChatTrace[] } }
-  | { type: 'TASK_HISTORY'; payload: { tasks: TaskRecord[] } }
+  | { type: 'TASK_HISTORY'; payload: { tasks: Array<TaskRecord & { resume: { allowed: true } | { allowed: false; reason: string } }> } | { error: string } }
+  | { type: 'TASK_RESUME_RESULT'; payload: { task_id: string; status: 'completed' | 'failed'; summary: string } }
+  | { type: 'KNOWLEDGE_RESULT'; payload: KnowledgeResult }
+  | { type: 'KNOWLEDGE_ANSWER'; payload: KnowledgeAnswerResult }
+  | { type: 'ORGANIZATION_CHECK_RESULT'; payload: OrganizationCheckReply }
+  | { type: 'ORGANIZATION_LIVE'; payload: import('./organization-live-protocol.js').OrganizationLiveReply }
   | { type: 'CHAT_CANCELLED'; payload: { request_id: string } }
   | { type: 'CHAT_STEER_QUEUED'; payload: { request_id: string; steer_id: string } }
   | { type: 'CHAT_STEER_APPLIED'; payload: { request_id: string; steer_id: string } }
@@ -62,10 +72,11 @@ export type RuntimeEvent =
   | { type: 'CHAT_COMPACTED'; payload: { request_id: string; summary: string; before_tokens: number; after_tokens: number; kept_messages: number } | { request_id: string; ok: false; message: string } }
   | { type: 'SETTINGS'; payload: { endpoint: string; protocol: string; model: string; token_count: number; providers?: Array<{ name: string; endpoint: string; protocol: string; model_count: number }> } }
   | { type: 'SETTINGS_SAVE_RESULT'; payload: { ok: true; settings: { endpoint: string; model: string; token_count: number } } | { ok: false; message: string } }
+  | { type: 'STORAGE_SETTINGS'; payload: { ok: true; saved: boolean } & ReturnType<typeof instanceStorageSettings> | { ok: false; message: string } }
   | { type: 'SCHEDULES'; payload: { ok: true; tasks: ScheduledTask[] } | { ok: false; message: string; tasks: ScheduledTask[] } }
   | { type: 'MCP_CONFIG'; payload: { servers: McpServerEntry[]; statuses: McpServerStatus[]; path: string } }
   | { type: 'MCP_CONFIG_SAVE_RESULT'; payload: { ok: true; servers: McpServerEntry[]; statuses: McpServerStatus[]; path: string } | { ok: false; message: string } }
-  | { type: 'HOT_PLUG_RESULT'; payload: { ok: true; servers: McpServerEntry[]; statuses: McpServerStatus[]; retrying?: string[]; adapters: { enabled: boolean; residents: SnowdomeResidentConfig[]; statuses: Record<string, PlugStatus | undefined> }; skills: { name: string; enabled: boolean }[]; tools: { name: string; enabled: boolean }[] } | { ok: false; message: string } }
+  | { type: 'HOT_PLUG_RESULT'; payload: { ok: true; servers: McpServerEntry[]; statuses: McpServerStatus[]; retrying?: string[]; skills: { name: string; enabled: boolean }[]; tools: { name: string; enabled: boolean }[] } | { ok: false; message: string } }
   | { type: 'WORKSPACE_RESULT'; payload: Record<string, unknown> & { request_id: string; kind: string } }
   | { type: 'BROWSER_AGENT_STATE'; payload: { paused: boolean } }
   | { type: 'APPROVAL_REQUIRED'; payload: ApprovalRequest }
@@ -74,7 +85,6 @@ export type RuntimeEvent =
   | { type: 'ASK_USER_REQUIRED'; payload: AskUserRequest }
   | { type: 'ASK_USER_PENDING'; payload: { requests: AskUserRequest[] } }
   | { type: 'ASK_USER_SETTLED'; payload: { ask_id: string } }
-  | { type: 'UPDATE_STATUS'; payload: import('./update-check.js').UpdateStatus }
   | { type: 'ROLLBACK_RESULT'; payload: { ok: true; restored: string[]; skipped: string[]; warning?: unknown } | { ok: false; message: string } };
 
 /** Sent once on connect. Lets a (re)connected panel rebuild its state node instead of waiting for the next transition. */
@@ -115,6 +125,11 @@ export class RuntimeWebSocketServer {
   private readonly replayBuffer: { seq: number; message: string }[] = [];
   private readonly statsSampler = new SystemStatsSampler();
   private statsTimer: NodeJS.Timeout | undefined;
+  private knowledgeStore: KnowledgeStore | undefined;
+
+  public instanceKnowledge(): KnowledgeStore {
+    return this.knowledgeStore ??= new KnowledgeStore();
+  }
 
   public constructor(
     private readonly machine: AgentStateMachine,
@@ -176,6 +191,13 @@ export class RuntimeWebSocketServer {
     });
   }
 
+  public async listeningPort(): Promise<number> {
+    if (!this.httpServer.listening) await once(this.server, 'listening');
+    const address = this.httpServer.address();
+    if (!address || typeof address === 'string') throw new Error('Runtime has no TCP listening address');
+    return address.port;
+  }
+
   /** Samples system stats only while at least one client is connected. */
   private ensureStatsTimer(): void {
     if (this.statsTimer) return;
@@ -196,12 +218,39 @@ export class RuntimeWebSocketServer {
       client.on('message', (data) => {
         try {
           const message: unknown = JSON.parse(data.toString());
+          if (message && typeof message === 'object' && 'type' in message && message.type === 'knowledge') {
+            this.send({ type: 'KNOWLEDGE_RESULT', payload: handleKnowledgeRequest(message, () => this.instanceKnowledge()) }, client);
+            return;
+          }
+          if (message && typeof message === 'object' && 'type' in message && message.type === 'organization_check') {
+            void this.handleOrganizationCheck(message, client);
+            return;
+          }
           void handler(message, client);
         } catch {
           this.reportError(new Error('Invalid WebSocket message JSON.'));
         }
       });
     });
+  }
+
+  private async handleOrganizationCheck(message: object, client: WebSocket): Promise<void> {
+    const request_id = 'request_id' in message && typeof message.request_id === 'string' && message.request_id.length <= 80 ? message.request_id : '';
+    let payload: OrganizationCheckReply;
+    try {
+      if (!request_id || !('action' in message) || (message.action !== 'validate' && message.action !== 'run') ||
+          !('json' in message) || typeof message.json !== 'string') {
+        throw new Error('组织验收请求参数无效。');
+      }
+      if (Buffer.byteLength(message.json, 'utf8') > MAX_ORGANIZATION_JSON_BYTES) throw new Error('组织配置超过 16 KiB。');
+      const input: unknown = JSON.parse(message.json.replace(/^\uFEFF/, ''));
+      payload = message.action === 'validate'
+        ? { request_id, action: 'validate', seat_count: validateOrganization(input).seats.length }
+        : { request_id, action: 'run', result: await checkOrganization(input) };
+    } catch (cause) {
+      payload = { request_id, error: cause instanceof Error ? cause.message : String(cause) };
+    }
+    this.send({ type: 'ORGANIZATION_CHECK_RESULT', payload }, client);
   }
 
   public get currentSeq(): number {
@@ -273,6 +322,7 @@ export class RuntimeWebSocketServer {
     for (const client of this.clients) client.close();
     await new Promise<void>((resolve, reject) => this.server.close((cause) => cause ? reject(cause) : resolve()));
     await new Promise<void>((resolve) => this.httpServer.close(() => resolve()));
+    this.knowledgeStore?.close();
   }
 }
 

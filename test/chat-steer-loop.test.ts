@@ -1,7 +1,7 @@
 ﻿import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HieroRuntime } from '../src/hiero-runtime.js';
@@ -19,6 +19,59 @@ function bufferedChatEvents(runtime: HieroRuntime, requestId: string): CapturedE
   const run = (runtime as unknown as { chatRuns: Map<string, { events: string[] }> }).chatRuns.get(requestId);
   return (run?.events ?? []).map((message) => JSON.parse(message) as CapturedEvent);
 }
+
+test('a fixed read-only chat uses the configured workspace even when the client requests auto mode', async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), 'hiero-read-only-chat-'));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const workspace = join(fixture, 'reference files');
+  await mkdir(workspace);
+  await writeFile(join(workspace, 'note.txt'), 'reference fixture');
+  t.mock.method(process, 'cwd', () => fixture);
+  const key = 'HIERO_READ_ONLY_CHAT_WORKSPACE';
+  const before = process.env[key];
+  process.env[key] = workspace;
+  let runtime: HieroRuntime;
+  try {
+    runtime = new HieroRuntime(0);
+  } finally {
+    if (before === undefined) delete process.env[key];
+    else process.env[key] = before;
+  }
+  try {
+    type Gateway = import('../src/model-gateway.js').CompletionGateway;
+    const calls: Array<Parameters<Gateway['complete']>> = [];
+    const longReply = 'reference answer '.repeat(250);
+    const gateway: Gateway = { complete: async (task, input) => {
+      calls.push([task, input]);
+      const tool_calls = calls.length === 1 ? [
+        { id: 'read', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"note.txt"}' } },
+        { id: 'write', type: 'function' as const, function: { name: 'write_file', arguments: '{"path":"note.txt","content":"changed"}' } },
+      ] : [];
+      return { model: 'fixture', token_id: 'fixture', content: tool_calls.length ? '' : longReply, tool_calls };
+    } };
+    Object.assign(runtime, { gateway });
+    const request = { type: 'chat' as const, permission: 'auto', messages: [{ role: 'user' as const, content: 'Read the fixture.' }] };
+    await runtime.handleChat({ ...request, request_id: 'wrong-workspace', workspace: fixture });
+    assert.match(String(bufferedChatEvents(runtime, 'wrong-workspace').find((event) => event.type === 'CHAT_ERROR')?.payload.message), /只读聊天只使用工作区/);
+    assert.equal(calls.length, 0);
+    await runtime.handleChat({ ...request, request_id: 'fixed-workspace', conversation_id: 'reference', non_git_policy: 'init' });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.[0].workspace_path.toLowerCase(), workspace.toLowerCase());
+    assert.equal(calls[0]?.[0].permission_mode, 'strict');
+    assert.deepEqual(calls[0]?.[1].tools?.map((tool) => tool.function.name).sort(), ['find_files', 'glob', 'grep', 'list_dir', 'read_file', 'search_files']);
+    const results = calls[1]?.[1].messages?.filter((message) => message.role === 'tool');
+    assert.match(String(results?.find((result) => result.name === 'read_file')?.content), /reference fixture/);
+    assert.match(String(results?.find((result) => result.name === 'write_file')?.content), /not available in this chat/);
+    assert.equal(bufferedChatEvents(runtime, 'fixed-workspace').at(-1)?.payload.content, longReply);
+    assert.equal(await readFile(join(workspace, 'note.txt'), 'utf8'), 'reference fixture');
+    await assert.rejects(access(join(workspace, '.git')), { code: 'ENOENT' });
+    await runtime.handleChat({ ...request, request_id: 'long-reply' });
+    assert.equal(bufferedChatEvents(runtime, 'long-reply').at(-1)?.payload.content, longReply);
+    await assert.rejects(access(join(workspace, '.hiero', 'replies')), { code: 'ENOENT' });
+  } finally {
+    await runtime.close();
+  }
+});
 
 test('chat runs isolate conversations, reject same-conversation overlap, and replay cancellation', async () => {
   const runtime = new HieroRuntime(0);

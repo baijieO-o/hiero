@@ -42,6 +42,12 @@ describe('config layers', () => {
     assert.deepEqual(paramsForModel(config, undefined), { temperature: 0.2, top_p: 0.9 });
   });
 
+  it('applies a configured chat name and does not replace it with an invalid name', () => {
+    const instance = parseConfigLayer('{"chat":{"name":"  Handbook Guide  "}}');
+    const invalid = parseConfigLayer('{"chat":{"name":"Other\\nrole"}}');
+    assert.equal(mergeConfig([instance, invalid]).chat?.name, 'Handbook Guide');
+  });
+
   it('ignores invalid fields and malformed JSON without failing', () => {
     assert.deepEqual(parseConfigLayer('{ not json'), {});
     const layer = parseConfigLayer(JSON.stringify({

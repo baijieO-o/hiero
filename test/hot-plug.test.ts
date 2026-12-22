@@ -5,7 +5,7 @@ import { CapabilityRouter } from '../src/capability-router.js';
 import { McpToolClient } from '../src/mcp-client.js';
 import { ToolGateway } from '../src/tool-gateway.js';
 import { z } from 'zod';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readHotPlugState } from '../src/hot-plug-state.js';
@@ -66,14 +66,20 @@ test('enabling an unknown MCP definition is rejected', async () => {
   await mcp.close();
 });
 
-test('a runtime-disabled skill is hidden from the router but stays discoverable', async () => {
-  const hidden = new Set(['agent_reach']);
+test('a runtime-disabled skill is hidden from the router but stays discoverable', async (t) => {
+  const root = tempRoot();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const name = 'fixture-skill';
+  const directory = join(root, '.agent', 'skills', name);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'SKILL.md'), 'Test skill');
+  const hidden = new Set([name]);
   const router = new CapabilityRouter(new McpToolClient(), (name) => !hidden.has(name));
-  await router.discoverSkills(process.cwd());
-  assert.ok(router.discoveredSkillSummaries().some((s) => s.name === 'agent_reach'), 'agent_reach must be discoverable');
-  assert.equal(router.skillSummaries().some((s) => s.name === 'agent_reach'), false);
+  await router.discoverSkills(root);
+  assert.ok(router.discoveredSkillSummaries().some((s) => s.name === name));
+  assert.equal(router.skillSummaries().some((s) => s.name === name), false);
   hidden.clear();
-  assert.equal(router.skillSummaries().some((s) => s.name === 'agent_reach'), true);
+  assert.equal(router.skillSummaries().some((s) => s.name === name), true);
 });
 test('skill and tool toggles persist across registry instances', () => {
   const root = tempRoot();

@@ -6,21 +6,18 @@ import type { RuntimeSocketMessage } from './runtime-socket';
 import { requestWorkspace, type SkillScope } from './workspace-request';
 
 type RuntimeMessage = RuntimeSocketMessage;
-const SKILL_SCOPE_LABELS: Record<SkillScope, string> = { project: '项目', user: '用户', agents: '通用', codex: 'Codex' };
+const SKILL_SCOPE_LABELS: Record<SkillScope, string> = { project: '项目', user: '实例', copilot: 'Copilot（只读）', agents: '通用（只读）', codex: 'Codex（只读）' };
 type SkillRecord = { id: string; name: string; scope: SkillScope; description: string; path: string; size: number };
 
 const SKILL_CATEGORIES = ['MCP 服务器', '技能', '指令', '智能体', '挂钩', '工具'] as const;
 type SkillCategory = (typeof SKILL_CATEGORIES)[number];
 
 type HotPlugItem = { name: string; enabled: boolean };
-type SnowdomeResidentState = { name: string; url: string; persona: string; driver: string };
-type SnowdomeConfigDraft = { residents: SnowdomeResidentState[] };
-type SnowdomeAdapterState = { enabled: boolean; residents: SnowdomeResidentState[]; statuses: Record<string, { enabled: boolean; error?: string } | undefined> };
-type HotPlugSnapshot = { servers: McpServerEntry[]; statuses: McpServerStatus[]; retrying?: string[]; adapters: SnowdomeAdapterState; skills: HotPlugItem[]; tools: HotPlugItem[] };
-type HotPlugKind = 'mcp' | 'skill' | 'tool' | 'adapter';
+type HotPlugSnapshot = { servers: McpServerEntry[]; statuses: McpServerStatus[]; retrying?: string[]; skills: HotPlugItem[]; tools: HotPlugItem[] };
+type HotPlugKind = 'mcp' | 'skill' | 'tool';
 
 /** Hot-plug state for MCP servers, skills and built-in tools, sharing one backend socket per view. */
-function useHotPlug(): { snapshot: HotPlugSnapshot | null; error: string | null; toggle: (kind: HotPlugKind, name: string, enabled: boolean) => void; saveAdapter: (config: SnowdomeConfigDraft) => void } {
+function useHotPlug(): { snapshot: HotPlugSnapshot | null; error: string | null; toggle: HotPlugToggleFn } {
   const [snapshot, setSnapshot] = useState<HotPlugSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
@@ -46,12 +43,7 @@ function useHotPlug(): { snapshot: HotPlugSnapshot | null; error: string | null;
     if (!socket || socket.readyState !== WebSocket.OPEN) { setError(`未连接到后端（${RUNTIME_WS_URL}）。`); return; }
     socket.send(JSON.stringify({ type: 'hot_plug_set', kind, name, enabled }));
   };
-  const saveAdapter = (config: SnowdomeConfigDraft) => {
-    const socket = socketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) { setError(`未连接到后端（${RUNTIME_WS_URL}）。`); return; }
-    socket.send(JSON.stringify({ type: 'hot_plug_set', snowdome: config }));
-  };
-  return { snapshot, error, toggle, saveAdapter };
+  return { snapshot, error, toggle };
 }
 
 function HotPlugToggle({ checked, label, onChange }: { checked: boolean; label: string; onChange: (checked: boolean) => void }): ReactElement {
@@ -157,55 +149,11 @@ function McpCategoryView(): ReactElement {
           stateOf={(item) => mcpCapability(item.name, item.enabled, hotPlug.snapshot?.statuses.find((status) => status.name === item.name), hotPlug.snapshot?.retrying?.includes(item.name) ?? false)}
         />
       ) : null}
-      {hotPlug.snapshot ? (
-        <SnowdomeAdapterView
-          adapter={hotPlug.snapshot.adapters}
-          error={hotPlug.error}
-          onToggle={hotPlug.toggle}
-          onSave={hotPlug.saveAdapter}
-        />
-      ) : null}
       <McpServersForm config={config} saveState={saveState} onSave={save} />
     </div>
   );
 }
 
-/** Snowdome adapter: a global switch plus the resident list. Each resident has its own Snowdome address and persona; all share one model. */
-function SnowdomeAdapterView({ adapter, error, onSave, onToggle }: { adapter: SnowdomeAdapterState; error: string | null; onSave: (config: SnowdomeConfigDraft) => void; onToggle: HotPlugToggleFn }): ReactElement {
-  const [residents, setResidents] = useState<SnowdomeResidentState[]>(adapter.residents);
-  useEffect(() => { setResidents(adapter.residents); }, [adapter.residents]);
-  const dirty = JSON.stringify(residents) !== JSON.stringify(adapter.residents);
-  const update = (index: number, patch: Partial<SnowdomeResidentState>) => setResidents(residents.map((resident, i) => (i === index ? { ...resident, ...patch } : resident)));
-  const add = () => setResidents([...residents, { name: `居民${residents.length + 1}`, url: 'ws://localhost:3000/agent', persona: '', driver: 'snowdome-planner-driver.js' }]);
-  const remove = (index: number) => setResidents(residents.filter((_, i) => i !== index));
-  return (
-    <details className="hot-plug-list snowdome-section" open>
-      <summary>Snowdome 适配器（{adapter.enabled ? '已开启' : '已停用'}，{residents.length} 个居民）</summary>
-      {error ? <p role="alert">{error}</p> : null}
-      <ul>
-        <li className={adapter.enabled ? '' : 'disabled'}>
-          <span>Snowdome 适配器</span>
-          <HotPlugToggle checked={adapter.enabled} label="adapter snowdome" onChange={(checked) => onToggle('adapter', 'snowdome', checked)} />
-        </li>
-      </ul>
-      <p className="skills-empty">启停立即生效。开启后每个居民各自以昵称登录其 Snowdome 地址，由 ~/.hiero/drivers 中的第三方驱动决策，人设各自配置。</p>
-      {residents.map((resident, index) => {
-        const status = adapter.statuses[resident.name];
-        return (
-          <div key={index} className="snowdome-resident">
-            {status?.error ? <p role="alert">{status.error}</p> : null}
-            <label>昵称 <input value={resident.name} onChange={(event) => update(index, { name: event.target.value })} /></label>
-            <label>服务端地址 <input value={resident.url} onChange={(event) => update(index, { url: event.target.value })} /></label>
-            <label>人设提示词 <textarea value={resident.persona} onChange={(event) => update(index, { persona: event.target.value })} /></label>
-            <button type="button" onClick={() => remove(index)}>删除居民</button>
-          </div>
-        );
-      })}
-      <button type="button" onClick={add}>添加居民</button>
-      <button type="button" disabled={!dirty} onClick={() => onSave({ residents })}>保存配置</button>
-    </details>
-  );
-}
 export function SkillsBuffer(): ReactElement {
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [category, setCategory] = useState<SkillCategory>('技能');
@@ -239,6 +187,7 @@ export function SkillsBuffer(): ReactElement {
   };
 
   const selected = skills.find((skill) => skill.id === selectedId) ?? null;
+  const editable = selected?.scope === 'project' || selected?.scope === 'user';
   const dirty = draft !== saved;
 
   const save = () => {
@@ -286,17 +235,19 @@ export function SkillsBuffer(): ReactElement {
                   </li>
                 );
               })}
-              {skills.length === 0 && <li className="skills-empty">未找到技能。可在 .agent/skills、~/.copilot/skills 或 ~/.agents/skills 下新建 &lt;name&gt;/SKILL.md。</li>}
+              {skills.length === 0 && <li className="skills-empty">未找到技能。可在项目 .agent/skills 或实例数据目录的 skills 下新建 &lt;name&gt;/SKILL.md。</li>}
             </ul>
             <div className="skills-editor">
               {selected ? (
                 <>
                   <div className="skills-editor-head">
                     <span>{selected.path}</span>
-                    <button type="button" onClick={save} disabled={!dirty}>保存</button>
-                    <button type="button" onClick={remove}>删除</button>
+                    {editable ? <>
+                      <button type="button" onClick={save} disabled={!dirty}>保存</button>
+                      <button type="button" onClick={remove}>删除</button>
+                    </> : <span>外部来源 · 只读</span>}
                   </div>
-                  <textarea value={draft} onChange={(event) => setDraft(event.target.value)} spellCheck={false} aria-label="SKILL.md 内容" />
+                  <textarea value={draft} onChange={(event) => setDraft(event.target.value)} readOnly={!editable} spellCheck={false} aria-label="SKILL.md 内容" />
                 </>
               ) : <p className="skills-empty">选择一个技能以查看或编辑。</p>}
               {status && <p className="skills-status">{status}</p>}

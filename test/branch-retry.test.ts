@@ -57,8 +57,9 @@ test('winning candidate is merged into the root and losing candidates leave no t
     assert.equal(readFileSync(join(root, 'candidate-1.txt'), 'utf8'), 'from 1');
     assert.equal(existsSync(join(root, 'candidate-0.txt')), false);
     assert.equal(existsSync(join(root, 'candidate-2.txt')), false);
-    assert.equal(existsSync(join(root, '.hiero', 'branches', 'r1-1')), false);
-    const branches = execFileSync('git', ['branch', '--list', 'hiero/branch-*'], { cwd: root, encoding: 'utf8' });
+    const worktrees = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: root, encoding: 'utf8' });
+    assert.equal(worktrees.match(/^worktree /gm)?.length, 1);
+    const branches = execFileSync('git', ['branch', '--list', 'hiero/instances/*'], { cwd: root, encoding: 'utf8' });
     assert.equal(branches.trim(), '');
   } finally {
     rmSync(root, { recursive: true, force: true });

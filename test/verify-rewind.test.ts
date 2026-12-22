@@ -95,6 +95,26 @@ test('a failed verification rewinds, replans and retries until it passes', async
   }
 });
 
+test('failed verification after resume hands off without rewinding or replanning', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'hiero-verify-resume-'));
+  try {
+    const machine = new AgentStateMachine();
+    const { executor, execCalls } = fakeExecutor();
+    const workflow = new AgentWorkflow(machine, executor, undefined, undefined, {
+      resume: { messages: [], evidence: [] },
+      verify: verification(false),
+      rewind: async () => { assert.fail('resumed work must not rewind'); },
+    });
+    const outcome = await workflow.run(task(workspace), 'goal');
+    assert.ok('handoff' in outcome);
+    assert.equal(execCalls(), 1);
+    assert.equal(machine.state, AgentState.Handoff);
+    assert.match(outcome.handoff.completed_steps[0] ?? '', /cmd: test/);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
 test('retries are bounded and exhaustion hands off instead of looping', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'hiero-verify-'));
   try {
@@ -139,6 +159,7 @@ test('a new task can start after a task ends in Verify or Handoff, but not mid-t
   assert.throws(() => machine.beginTask(), (cause: unknown) => (cause as { record?: { code: string } }).record?.code === 'ORG-003');
 
   machine.transition(AgentState.Verify);
+  assert.throws(() => machine.transition(AgentState.Plan), (cause: unknown) => (cause as { record?: { code: string } }).record?.code === 'ORG-002');
   machine.beginTask();
   assert.equal(machine.state, AgentState.Plan);
 
@@ -148,15 +169,38 @@ test('a new task can start after a task ends in Verify or Handoff, but not mid-t
   assert.equal(machine.state, AgentState.Plan);
 });
 
-test('a verify run with no cmd criteria passes and reports every criterion as skipped', async () => {
+test('a workflow with only non-command criteria completes without verification or retry', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'hiero-verify-'));
   try {
-    const result = await runVerification({ workspacePath: workspace, acceptanceCriteria: ['looks good'], permissionMode: 'standard', run: async () => { throw new Error('must not run'); } });
-    assert.equal(result.verified, true);
-    assert.equal(result.checks[0]?.status, 'skipped');
+    const { executor, execCalls } = fakeExecutor();
+    const workflow = new AgentWorkflow(new AgentStateMachine(), executor);
+    const outcome = await workflow.run({ ...task(workspace), acceptance_criteria: ['looks good'] }, 'goal');
+    assert.ok(!('handoff' in outcome));
+    assert.deepEqual(outcome.verification.checks.map((check) => check.status), ['skipped']);
+    assert.equal(outcome.verification.verified, null);
+    assert.equal(outcome.retries, 0);
+    assert.equal(execCalls(), 1);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
+});
+
+test('empty checks and runner errors fail without hiding other check results', async () => {
+  const seen: string[] = [];
+  const result = await runVerification({
+    workspacePath: '',
+    acceptanceCriteria: ['cmd: ', 'cmd: broken', 'cmd: good'],
+    permissionMode: 'standard',
+    run: async (_root, command) => {
+      seen.push(command);
+      if (command === 'broken') throw new Error('runner unavailable');
+      return { command, cwd: '', exitCode: 0, output: '', timedOut: false };
+    },
+  });
+  assert.deepEqual(seen, ['broken', 'good']);
+  assert.deepEqual(result.checks.map((check) => check.status), ['failed', 'failed', 'passed']);
+  assert.match(result.checks[1]?.reason ?? '', /runner unavailable/);
+  assert.equal(result.verified, false);
 });
 
 test('a cmd criterion runs its command and fails on a non-zero exit', async () => {

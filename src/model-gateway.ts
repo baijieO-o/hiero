@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { error, HieroError, type TaskContract } from './contracts.js';
 import type { ModelParams } from './config.js';
+import type { ModelProtocol } from './model-endpoint.js';
 
 export interface ModelMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -221,7 +222,7 @@ export function parseTokenList(raw: string | undefined): string[] {
 }
 
 /** One OpenAI-compatible provider with its own endpoint and keys, used for the models listed in `models`. */
-export type ModelProtocol = 'openai' | 'openai-responses' | 'anthropic' | 'gemini';
+export type { ModelProtocol } from './model-endpoint.js';
 
 export const MODEL_PROTOCOLS: readonly ModelProtocol[] = ['openai', 'openai-responses', 'anthropic', 'gemini'];
 
@@ -311,6 +312,7 @@ export class OpenAICompatibleTransport implements ModelTransport {
     private readonly timeoutMs = 120_000,
     private readonly maxTokens?: number,
     private readonly paramsFor: (model: string | undefined) => ModelParams = () => ({}),
+    private readonly redirect: RequestRedirect = 'follow',
   ) {}
 
   /** Per-model params from config win over the env-level max token default. */
@@ -347,6 +349,7 @@ export class OpenAICompatibleTransport implements ModelTransport {
       if (token) headers.authorization = 'Bearer ' + token;
       const response = await fetch(endpoint, {
         method: 'POST',
+        redirect: this.redirect,
         headers,
         body: JSON.stringify({
           model: request.model,

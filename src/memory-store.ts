@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { instanceDataDir, instanceWorkspaceDataDir } from './instance-data.js';
 
 export type MemoryScope = 'global' | 'project';
 
@@ -15,8 +15,7 @@ export interface MemoryRecord {
 }
 
 export function memoryPath(scope: MemoryScope, workspacePath: string): string {
-  if (scope === 'project') return join(workspacePath, '.agent', MEMORY_FILE);
-  return join(homedir(), '.hiero', MEMORY_FILE);
+  return join(scope === 'project' ? instanceWorkspaceDataDir(workspacePath) : instanceDataDir(), MEMORY_FILE);
 }
 
 function assertScope(scope: unknown): asserts scope is MemoryScope {

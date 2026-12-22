@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,6 +41,30 @@ test('ProcessManager keeps only the newest lines within its buffer limit', async
   assert.ok(output.at(-1)?.text.includes('line 20'));
 });
 
+test('ProcessManager exposes the nonzero exit code and bounded final output', async () => {
+  const manager = new ProcessManager();
+  const info = manager.start('1..20 | ForEach-Object { Write-Output (([string][char]92 * 1200) + " line $_") }; [Console]::Error.Write("tail"); exit 7', process.cwd(), 'agent');
+  await waitFor(() => info.status === 'exited');
+  const result = await manager.result(info.id);
+  assert.equal(result.status, 'exited');
+  assert.equal(result.exitCode, 7);
+  assert.equal(result.spawnFailed, false);
+  assert.equal(result.truncated, true);
+  assert.ok(JSON.stringify(result).length <= 16_000);
+  assert.ok(result.lines.some(({ stream, text }) => stream === 'stdout' && text.endsWith('line 20')));
+  assert.ok(result.lines.some(({ stream, text }) => stream === 'stderr' && text === 'tail'));
+});
+
+test('ProcessManager distinguishes a shell launch failure from a command exit', async () => {
+  const manager = new ProcessManager();
+  const info = manager.start('Write-Output unreachable', join(tmpdir(), `hiero-missing-${randomUUID()}`), 'agent');
+  const result = await manager.result(info.id);
+  assert.equal(result.status, 'exited');
+  assert.equal(result.exitCode, null);
+  assert.equal(result.spawnFailed, true);
+  assert.ok(result.lines.some(({ stream }) => stream === 'stderr'));
+});
+
 test('ProcessManager restores earlier running processes as detached and cannot stop them', () => {
   const dir = mkdtempSync(join(tmpdir(), 'hiero-proc-'));
   try {
@@ -77,4 +102,20 @@ test('ProcessManager stop returns false for unknown or already-finished processe
   const info = manager.start('Write-Output done', process.cwd(), 'manual');
   await waitFor(() => manager.list().find((p) => p.id === info.id)?.status === 'exited');
   assert.equal(manager.stop(info.id), false);
+});
+
+test('PowerShell retains state across inputs and reports its exit', async () => {
+  const manager = new ProcessManager();
+  const shell = manager.openShell('powershell', process.cwd());
+  try {
+    await manager.write(shell.id, '$hieroValue = 13\n');
+    await manager.write(shell.id, 'Write-Output ("hiero=" + $hieroValue)\n');
+    await waitFor(() => manager.output(shell.id).some(({ text }) => text.includes('hiero=13')));
+    await manager.write(shell.id, 'exit 7\n');
+    await waitFor(() => shell.status === 'exited');
+    assert.equal((await manager.result(shell.id)).exitCode, 7);
+    await assert.rejects(manager.write(shell.id, 'not sent\n'), /not running/);
+  } finally {
+    manager.stopInteractive([shell.id]);
+  }
 });

@@ -20,8 +20,8 @@ export interface VerificationCheck {
 }
 
 export interface VerificationResult {
-  /** True when no check failed. A run with no commands is treated as passed and reports every check as skipped. */
-  verified: boolean;
+  /** True when command checks passed, false on failure, null when no executable checks were supplied. */
+  verified: boolean | null;
   checks: VerificationCheck[];
 }
 
@@ -57,7 +57,17 @@ export async function runVerification(options: VerificationOptions): Promise<Ver
       checks.push({ criterion, status: 'failed', command, reason: 'Verification commands are not run in strict mode.' });
       continue;
     }
-    const result = await run(options.workspacePath, command);
+    if (!command) {
+      checks.push({ criterion, status: 'failed', reason: 'Verification command is empty.' });
+      continue;
+    }
+    let result: CommandResult;
+    try {
+      result = await run(options.workspacePath, command);
+    } catch (cause) {
+      checks.push({ criterion, status: 'failed', command, reason: `Verification command could not run: ${cause instanceof Error ? cause.message : String(cause)}` });
+      continue;
+    }
     const passed = result.exitCode === 0 && !result.timedOut;
     checks.push({
       criterion,
@@ -69,6 +79,6 @@ export async function runVerification(options: VerificationOptions): Promise<Ver
       ...(result.timedOut ? { reason: 'Verification command timed out.' } : {}),
     });
   }
-  const verified = checks.every((check) => check.status !== 'failed');
+  const verified = checks.some((check) => check.status === 'failed') ? false : checks.some((check) => check.status === 'passed') ? true : null;
   return { verified, checks };
 }

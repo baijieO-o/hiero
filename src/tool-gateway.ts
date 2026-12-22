@@ -19,7 +19,7 @@ export type ToolEffect = 'read' | 'workspace' | 'external';
 export interface RegisteredTool<TInput, TResult, TExecutable = TInput> {
   name: string;
   inputSchema: ZodType<TInput>;
-  execute(input: TExecutable): Promise<TResult> | TResult;
+  execute(input: TExecutable, permissionMode?: PermissionMode): Promise<TResult> | TResult;
   irreversible?: boolean;
   effect?: ToolEffect;
   networkAccess?: boolean;
@@ -27,7 +27,7 @@ export interface RegisteredTool<TInput, TResult, TExecutable = TInput> {
    * Optional preview for approval. Runs on the validated model input and returns what the operator sees
    * plus a builder for the executable input from the hunks they accepted. Null means nothing would change.
    */
-  review?: (input: TInput) => Promise<ReviewPlan<TExecutable>> | ReviewPlan<TExecutable>;
+  review?: (input: TInput, permissionMode?: PermissionMode) => Promise<ReviewPlan<TExecutable>> | ReviewPlan<TExecutable>;
 }
 
 export interface ReviewPlan<TExecutable> {
@@ -72,6 +72,8 @@ export class ToolGateway {
   private breakpoints: ReadonlySet<string> = new Set();
   private categoryRules: CategoryRules = DEFAULT_CATEGORY_RULES;
   private beforeExecute: ((name: string) => Promise<void>) | undefined;
+
+  public constructor(private readonly allowHostFiles = true) {}
 
   public setBeforeExecute(hook: (name: string) => Promise<void>): void { this.beforeExecute = hook; }
 
@@ -133,6 +135,7 @@ export class ToolGateway {
       || (categoryAsks && tool.effect !== 'read')
       || this.breakpoints.has(toolName);
     const requiresApproval = needsApproval && permissionMode !== 'auto';
+    const filePermission = !this.allowHostFiles && permissionMode === 'auto' ? 'standard' : permissionMode;
     const approver = this.approver;
     if (requiresApproval && !approver) {
       throw error('GOV-001', 'blocker', `Tool '${toolName}' requires approval${this.breakpoints.has(toolName) ? ' (breakpoint)' : ' for irreversible effects'}.`, 'Obtain human approval or use an allowed permission mode.');
@@ -144,7 +147,7 @@ export class ToolGateway {
     // Tools with a review always run it, so the executable input is built the same way in every mode.
     let executable: unknown = parsed.data;
     if (tool.review) {
-      const plan = await tool.review(parsed.data);
+      const plan = await tool.review(parsed.data, filePermission);
       let accepted = new Set(plan.hunkIds);
       if (requiresApproval && approver) {
         const decision = await approver(toolName, { ...parsed.data, review: plan.preview, hunk_ids: plan.hunkIds });
@@ -168,7 +171,7 @@ export class ToolGateway {
     }
 
     try {
-      const result = await tool.execute(executable as TInput);
+      const result = await tool.execute(executable as TInput, filePermission);
       return {
         evidence_id: randomUUID(),
         intent_id: intentId,

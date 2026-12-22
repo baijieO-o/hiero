@@ -7,8 +7,8 @@ export const LOAD_SKILL_TOOL_DEFINITION: ModelToolDefinition = {
   type: 'function',
   function: {
     name: 'load_skill',
-    description: 'Load the full SKILL.md instructions for one of the skills listed under "Available skills". Call this before following a skill; the listed descriptions are only a summary.',
-    parameters: { type: 'object', additionalProperties: false, properties: { name: { type: 'string' } }, required: ['name'] },
+    description: 'Read the full SKILL.md for a relevant skill listed under "Available skills" before following it. The listing is only a summary. Loading does not run the skill or grant tool access.',
+    parameters: { type: 'object', additionalProperties: false, properties: { name: { type: 'string', description: 'Exact skill name from "Available skills", not a filesystem path.' } }, required: ['name'] },
   },
 };
 

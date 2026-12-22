@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { instanceDataDir } from './instance-data.js';
 
 /** A recurring prompt run by the runtime at a fixed interval. */
 export interface ScheduledTask {
@@ -31,7 +31,7 @@ export const MIN_INTERVAL_MINUTES = 1;
 export const MAX_INTERVAL_MINUTES = 60 * 24 * 30;
 
 export function defaultSchedulesPath(): string {
-  return join(homedir(), '.hiero', 'schedules.json');
+  return join(instanceDataDir(), 'schedules.json');
 }
 
 /** Returns the next run time after `from`, given a fixed interval in minutes. */

@@ -1,15 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { instanceDataDir } from './instance-data.js';
 
 /**
- * Per-machine list of folders the runtime may use as a workspace.
- * Stored in ~/.hiero so it is never committed to the repository.
+ * Per-instance list of folders the runtime may use as a workspace.
  * When the file is missing, only the runtime's start directory is allowed, which keeps existing behavior.
  */
 export function defaultAllowlistPath(): string {
-  return join(homedir(), '.hiero', 'workspace-allowlist.json');
+  return join(instanceDataDir(), 'workspace-allowlist.json');
 }
 
 export function loadAllowlist(path: string, fallbackRoot: string): string[] {

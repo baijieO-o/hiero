@@ -9,7 +9,6 @@ const press = (code: string, mods: Partial<KeyEventLike> = {}): KeyEventLike => 
 test('Ctrl+Shift letter shortcuts map to their actions', () => {
   assert.equal(shortcutFromEvent(press('KeyY', { ctrlKey: true, shiftKey: true })), 'newChat');
   assert.equal(shortcutFromEvent(press('KeyL', { ctrlKey: true, shiftKey: true })), 'focusChatInput');
-  assert.equal(shortcutFromEvent(press('KeyP', { ctrlKey: true, shiftKey: true })), 'focusCommand');
   assert.equal(shortcutFromEvent(press('KeyE', { ctrlKey: true, shiftKey: true })), 'toggleMenu');
   assert.equal(shortcutFromEvent(press('KeyU', { ctrlKey: true, shiftKey: true })), 'openDocs');
 });
@@ -30,4 +29,5 @@ test('plain keys, missing Shift, or Alt do not trigger shortcuts', () => {
 
 test('unbound combos return null', () => {
   assert.equal(shortcutFromEvent(press('KeyZ', { ctrlKey: true, shiftKey: true })), null);
+  assert.equal(shortcutFromEvent(press('KeyP', { ctrlKey: true, shiftKey: true })), null);
 });

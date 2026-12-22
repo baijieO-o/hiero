@@ -26,7 +26,7 @@ export function defaultFrontendDir(): string {
  * Serves the built frontend on loopback only. Requests outside `frontendDir` are rejected,
  * so path traversal cannot read other files.
  */
-export function startStaticServer(port: number, frontendDir = defaultFrontendDir()): Server {
+export function startStaticServer(port: number, frontendDir = defaultFrontendDir(), runtimePort?: number): Server {
   const root = resolve(frontendDir);
   const server = createServer(async (req, res) => {
     try {
@@ -42,7 +42,9 @@ export function startStaticServer(port: number, frontendDir = defaultFrontendDir
         res.writeHead(404).end('Not found');
         return;
       }
-      const body = await readFile(target);
+      const body = runtimePort !== undefined && target === join(root, 'index.html')
+        ? (await readFile(target, 'utf8')).replace('</head>', `<meta name="hiero-runtime-port" content="${runtimePort}"></head>`)
+        : await readFile(target);
       res.writeHead(200, { 'Content-Type': CONTENT_TYPES[extname(target)] ?? 'application/octet-stream' });
       res.end(body);
     } catch {

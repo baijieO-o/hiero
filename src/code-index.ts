@@ -115,7 +115,10 @@ export class CodeIndex {
 export function createSymbolSearchTool(index: CodeIndex): RegisteredTool<{ query: string; limit?: number | undefined }, { symbols: SymbolEntry[] }> {
   return {
     name: 'symbol_search',
-    inputSchema: z.object({ query: z.string().min(1), limit: z.number().int().optional() }),
+    inputSchema: z.object({
+      query: z.string().min(1).describe('Exact or partial declaration name, case-insensitive; not a path or a search for references.'),
+      limit: z.number().int().optional().describe('Maximum declarations to return; defaults to 50 and is clamped to 1-200.'),
+    }),
     effect: 'read',
     execute: async ({ query, limit }) => ({ symbols: await index.searchSymbols(query, limit) }),
   };

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { instanceDataDir, instanceWorkspaceDataDir } from './instance-data.js';
 import type { MemoryScope } from './memory-store.js';
 import { cosineSimilarity, type Embedder } from './embedding.js';
 
@@ -48,8 +48,7 @@ export function setDeepMemoryEmbedder(embedder: Embedder | undefined): void {
 }
 
 export function deepMemoryPath(scope: MemoryScope, workspacePath: string): string {
-  if (scope === 'project') return join(workspacePath, '.agent', DEEP_FILE);
-  return join(homedir(), '.hiero', DEEP_FILE);
+  return join(scope === 'project' ? instanceWorkspaceDataDir(workspacePath) : instanceDataDir(), DEEP_FILE);
 }
 
 async function readEntries(scope: MemoryScope, workspacePath: string): Promise<DeepMemoryEntry[]> {

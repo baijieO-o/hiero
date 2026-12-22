@@ -1,7 +1,9 @@
 import { mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import type { TaskContract } from './contracts.js';
+import { instanceDataDir } from './instance-data.js';
 
 export type TaskStatus = 'running' | 'completed' | 'failed' | 'interrupted';
 
@@ -14,6 +16,14 @@ export interface TaskRecord {
   created_at: string;
   updated_at: string;
 }
+
+const taskSettingsSchema = z.object({
+  model_config: z.object({ preferred_model: z.string(), fallback_chain: z.array(z.string()) }),
+  permission_mode: z.enum(['strict', 'standard', 'auto']),
+  context_mode: z.enum(['ephemeral', 'persistent_md']),
+  acceptance_criteria: z.array(z.string()),
+  budget_envelope: z.object({ max_tokens: z.number(), max_time_ms: z.number() }),
+});
 
 export interface TaskTransitionRecord {
   task_id: string;
@@ -92,7 +102,7 @@ function toSubtaskRecord(row: SubtaskRow): SubtaskRecord {
 }
 
 export function defaultStorePath(): string {
-  return join(homedir(), '.hiero', 'hiero.db');
+  return join(instanceDataDir(), 'hiero.db');
 }
 
 /** Persists agent task state and transitions to a local SQLite file so they survive restarts. */
@@ -111,7 +121,8 @@ export class StateStore {
         status TEXT NOT NULL,
         last_state TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        contract_json TEXT
       );
       CREATE TABLE IF NOT EXISTS task_transitions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -142,14 +153,23 @@ export class StateStore {
         updated_at TEXT NOT NULL
       );
     `);
+    if (!this.db.prepare('PRAGMA table_info(tasks)').all().some((column) => column.name === 'contract_json')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN contract_json TEXT');
+    }
   }
 
-  public startTask(taskId: string, workspacePath: string, goal: string): void {
+  public startTask(task: TaskContract, goal: string): void {
+    const { task_id, workspace_path, ...settings } = task;
     const now = new Date().toISOString();
-    this.db.prepare(`INSERT INTO tasks (task_id, workspace_path, goal, status, last_state, created_at, updated_at)
-      VALUES (?, ?, ?, 'running', 'Plan', ?, ?)
-      ON CONFLICT(task_id) DO UPDATE SET status = 'running', updated_at = excluded.updated_at`)
-      .run(taskId, workspacePath, goal, now, now);
+    this.db.prepare(`INSERT INTO tasks (task_id, workspace_path, goal, status, last_state, created_at, updated_at, contract_json)
+      VALUES (?, ?, ?, 'running', 'Plan', ?, ?, ?)`)
+      .run(task_id, workspace_path, goal, now, now, JSON.stringify(taskSettingsSchema.parse(settings)));
+  }
+
+  public getTaskContract(taskId: string): TaskContract | undefined {
+    const row = this.db.prepare('SELECT task_id, workspace_path, contract_json FROM tasks WHERE task_id = ?').get(taskId) as { task_id: string; workspace_path: string; contract_json: string | null } | undefined;
+    if (!row || row.contract_json === null) return undefined;
+    return { task_id: row.task_id, workspace_path: row.workspace_path, ...taskSettingsSchema.parse(JSON.parse(row.contract_json)) };
   }
 
   /** Marks an interrupted task as running again, keeping its original goal and workspace. */
@@ -187,11 +207,11 @@ export class StateStore {
   }
 
   public getTask(taskId: string): TaskRecord | undefined {
-    return this.db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId) as unknown as TaskRecord | undefined;
+    return this.db.prepare('SELECT task_id, workspace_path, goal, status, last_state, created_at, updated_at FROM tasks WHERE task_id = ?').get(taskId) as unknown as TaskRecord | undefined;
   }
 
   public listTasks(limit = 50): TaskRecord[] {
-    return this.db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?').all(limit) as unknown as TaskRecord[];
+    return this.db.prepare('SELECT task_id, workspace_path, goal, status, last_state, created_at, updated_at FROM tasks ORDER BY updated_at DESC LIMIT ?').all(limit) as unknown as TaskRecord[];
   }
 
   public listTransitions(taskId: string): TaskTransitionRecord[] {

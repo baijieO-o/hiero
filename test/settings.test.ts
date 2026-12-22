@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -74,5 +74,36 @@ test('readModelSettings reports token count without exposing token values', asyn
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  }
+});
+
+test('settings persist exact and base addresses and reject invalid URLs before writing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hiero-endpoint-'));
+  const keys = ['HIERO_LLM_ENDPOINT', 'HIERO_LLM_ENDPOINT_MODE', 'HIERO_LLM_PROTOCOL', 'HIERO_LLM_MODEL', 'HIERO_LLM_TOKENS', 'HIERO_LLM_TASK_MODELS'];
+  const previous = keys.map((key) => [key, process.env[key]] as const);
+  const runtime = new HieroRuntime(0);
+  runtime.secrets = new SecretStore(join(root, 'store'));
+  try {
+    const endpoint = 'https://save.test/custom/?version=1&tag=a%20b';
+    const input = { endpoint, protocol: 'openai', model: 'demo', tokens: '' };
+    const saved = runtime.saveModelSettings({ ...input, endpoint_mode: 'exact' }, root);
+    assert.equal(saved.endpoint, endpoint);
+    assert.equal(saved.endpoint_mode, 'exact');
+    const path = join(root, '.env');
+    const text = readFileSync(path, 'utf8');
+    assert.ok(text.includes(`HIERO_LLM_ENDPOINT=${endpoint}\n`));
+    assert.ok(text.includes('HIERO_LLM_ENDPOINT_MODE=exact\n'));
+    assert.throws(() => runtime.saveModelSettings({ ...input, endpoint: 'https://save.test/path#fragment', endpoint_mode: 'exact' }, root), /片段/);
+    assert.equal(readFileSync(path, 'utf8'), text);
+    const base = runtime.saveModelSettings({ ...input, endpoint: 'https://save.test/v1', endpoint_mode: 'base' }, root);
+    assert.equal(base.endpoint, 'https://save.test/v1');
+    assert.equal(runtime.readModelSettings().endpoint_mode, 'base');
+  } finally {
+    await runtime.close();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true });
   }
 });
