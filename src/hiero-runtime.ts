@@ -19,7 +19,8 @@ export { hitlBreakpointsFromEnv };
 import { CapabilityRouter } from './capability-router.js';
 import { capabilityPromptBlock, mcpSearchGuidance } from './capability-summary.js';
 import { PlanIdAllocator, parsePlanArguments, parsePlanSteps, type PlanStep, type PlanStepInput } from './chat-plan.js';
-import { ASK_USER_TOOL_DEFINITION, SUBTASK_TOOL_DEFINITION, CHAT_TOOL_DEFINITIONS, CHAT_FILE_WRITES, EDIT_FILE_TOOL_DEFINITION, LIST_AGENTS_TOOL, READ_AGENT_TOOL, READ_ONLY_WORKSPACE_TOOLS, TAKE_OVER_AGENT_TOOL, TASK_TOOL, UPDATE_PLAN_TOOL_DEFINITION, WRITE_FILE_TOOL_DEFINITION } from './chat-tool-definitions.js';
+import { AGENT_DIALOG_TOOL, ASK_USER_TOOL_DEFINITION, SUBTASK_TOOL_DEFINITION, CHAT_TOOL_DEFINITIONS, CHAT_FILE_WRITES, EDIT_FILE_TOOL_DEFINITION, LIST_AGENTS_TOOL, READ_AGENT_TOOL, READ_ONLY_WORKSPACE_TOOLS, TAKE_OVER_AGENT_TOOL, TASK_TOOL, UPDATE_PLAN_TOOL_DEFINITION, WRITE_FILE_TOOL_DEFINITION } from './chat-tool-definitions.js';
+import { AgentDialogs } from './agent-dialogs.js';
 import { mcpConfigPath, readMcpConfig, saveMcpConfig, toClientConfig, type McpServerEntry } from './mcp-config.js';
 import { McpToolClient } from './mcp-client.js';
 import { HotPlugRegistry } from './hot-plug.js';
@@ -270,7 +271,7 @@ function summarizeSubtask(record: SubtaskRecord) {
 
 function chatToolDefinitions(subagent: SubagentSettings): ModelToolDefinition[] {
   const base = subagent.enabled ? CHAT_TOOL_DEFINITIONS : CHAT_TOOL_DEFINITIONS.filter((tool) => !SUBAGENT_TOOL_NAMES.has(tool.function.name));
-  return [...base, ASK_USER_TOOL_DEFINITION, UPDATE_PLAN_TOOL_DEFINITION, SUBTASK_TOOL_DEFINITION, ...(subagent.enabled ? [LIST_AGENTS_TOOL, READ_AGENT_TOOL, TAKE_OVER_AGENT_TOOL, TASK_TOOL] : [])];
+  return [...base, ASK_USER_TOOL_DEFINITION, UPDATE_PLAN_TOOL_DEFINITION, SUBTASK_TOOL_DEFINITION, ...(subagent.enabled ? [LIST_AGENTS_TOOL, READ_AGENT_TOOL, TAKE_OVER_AGENT_TOOL, TASK_TOOL, AGENT_DIALOG_TOOL] : [])];
 }
 
 
@@ -1569,6 +1570,9 @@ export class HieroRuntime {
       const approvalContext: ApprovalContext = { request_id: request.request_id, conversation_id: request.conversation_id, workspace: workspacePath, signal };
       const chatToolGateway = this.createChatToolGateway(workspacePath, true, request.category_rules, request.conversation_id, approvalContext);
       const compactor = this.createCompactor(DEFAULT_KEEP_RECENT, run.gateway, run.compactModel ?? model);
+      const dialogs = new AgentDialogs();
+      const dialogModel = run.subagentModel ?? model;
+      const dialogCompactor = this.createCompactor(DEFAULT_KEEP_RECENT, run.gateway, run.compactModel ?? dialogModel);
       // Supplements queued during the run enter the context right before the next model call.
       // The plan of this run. Its step ids are kept across model revisions and user edits.
       let currentPlan: PlanStep[] = [];
@@ -1637,7 +1641,8 @@ export class HieroRuntime {
           if (isDelegate && subagent.maxPerChat !== -1 && delegatedChatTotal >= subagent.maxPerChat) {
             return JSON.stringify({ error: `子代理调用被限制：已达到单次聊天累计上限 ${subagent.maxPerChat}。这不是并发排队。` });
           }
-          const endToolCall = trace.begin(isDelegate ? 'subagent_call' : 'tool_call', call.function.name, summarizeForTrace(call.function.arguments));
+          const isDialog = call.function.name === 'agent_dialog';
+          const endToolCall = trace.begin(isDelegate || isDialog ? 'subagent_call' : 'tool_call', call.function.name, isDialog ? undefined : summarizeForTrace(call.function.arguments));
           let result: string;
           if (call.function.name === 'task') {
             let args: unknown;
@@ -1674,6 +1679,22 @@ export class HieroRuntime {
               background.set(id, agent);
               result = JSON.stringify({ id, status: state.status });
             }
+          } else if (isDialog) {
+            result = JSON.stringify(await dialogs.run(call.function.arguments, signal, async (id, history) => {
+              if (subagent.maxPerChat !== -1 && delegatedChatTotal >= subagent.maxPerChat) {
+                throw new Error(`子代理调用被限制：已达到单次聊天累计上限 ${subagent.maxPerChat}。这不是并发排队。`);
+              }
+              delegatedChatTotal += 1;
+              const dialogTask: TaskContract = { ...task, task_id: id, model_config: { preferred_model: dialogModel, fallback_chain: [] }, permission_mode: 'strict' };
+              if (estimateTokens(history, []) > CHAT_COMPACT_TOKENS) {
+                const compacted = await dialogCompactor.compact(dialogTask, history);
+                history.splice(0, history.length, ...compacted);
+              }
+              signal.throwIfAborted();
+              const reply = await run.gateway.complete(dialogTask, { prompt: '', messages: history, signal });
+              track(reply);
+              return reply;
+            }));
           } else if (call.function.name === 'list_agents') {
             result = JSON.stringify({ modes: ['read', 'write', 'general'], agents: [...background].map(([id, agent]) => ({ id, mode: agent.mode, status: agent.status })) });
           } else if (call.function.name === 'read_agent') {
@@ -1720,7 +1741,7 @@ export class HieroRuntime {
             result = await this.runChatTool(chatToolGateway, call.function.name, call.function.arguments, task.permission_mode, signal);
           }
           const delegationStatus = isDelegate ? (JSON.parse(result) as AgentReport).status : undefined;
-          endToolCall({ ok: !isToolErrorResult(result) && delegationStatus !== 'turn_limit' && delegationStatus !== 'budget_exceeded', detail: summarizeForTrace(result) });
+          endToolCall({ ok: !isToolErrorResult(result) && delegationStatus !== 'turn_limit' && delegationStatus !== 'budget_exceeded', detail: isDialog ? undefined : summarizeForTrace(result) });
           sendTrace();
           return result;
         };

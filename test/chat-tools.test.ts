@@ -354,6 +354,68 @@ for (const cap of [undefined, 2]) test(`chat drains seven background delegations
   }
 });
 
+test('three child dialogs retain separate histories for 30 rounds and cannot cross requests', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'hiero-chat-dialogs-'));
+  const runtime = new HieroRuntime(0, join(workspace, 'state.db'), join(workspace, 'schedules.json'), join(workspace, 'processes.json'));
+  t.after(async () => {
+    await runtime.close();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  const ids: string[] = [];
+  const turns = [0, 0, 0];
+  let parentId: string | undefined;
+  const reply = (content: string): ModelResponse => ({ model: 'mock', token_id: 'test', content });
+  runtime['gateway'] = {
+    complete: async (task, request) => {
+      const messages = request.messages ?? [];
+      if (!request.tools?.some(({ function: fn }) => fn.name === 'agent_dialog')) {
+        assert.equal(task.permission_mode, 'strict');
+        assert.ok(!request.tools?.length);
+        const seat = ids.indexOf(task.task_id);
+        assert.ok(seat >= 0);
+        if (messages.at(-1)?.content === 'invalid') return reply('');
+        const turn = ++turns[seat]!;
+        assert.match(messages[0]?.content ?? '', new RegExp(`Seat ${seat}$`));
+        assert.deepEqual(messages.slice(1).map(({ content }) => content), Array.from({ length: 2 * turn - 1 }, (_, i) => `${seat}:${Math.floor(i / 2) + 1}:${i % 2 ? 'reply' : 'message'}`));
+        return reply(`${seat}:${turn}:reply`);
+      }
+      const previous = messages.filter((message) => message.role === 'tool' && message.name === 'agent_dialog');
+      const tools = (args: object[]) => ({ ...reply(''), tool_calls: args.map((arg, index) => ({ id: `dialog-${previous.length}-${index}`, type: 'function' as const, function: { name: 'agent_dialog', arguments: JSON.stringify({ id: '', message: '', role: '', ...arg }) } })) });
+      const send = (seat: number, message: string) => ({ action: 'send', id: ids[seat], message });
+      parentId ??= task.task_id;
+      if (task.task_id !== parentId) {
+        if (!previous.length) return tools([send(1, 'outside request')]);
+        assert.match(JSON.parse(previous[0]!.content).error, /Unknown or closed dialog/);
+        return reply('isolated');
+      }
+      if (!previous.length) return tools([0, 1, 2].map((seat) => ({ action: 'open', role: `Seat ${seat}` })));
+      if (!ids.length) ids.push(...previous.map(({ content }) => JSON.parse(content).id));
+      if (previous.length === 3) return tools([send(0, 'invalid'), send(0, ' ')]);
+      const round = (previous.length - 5) / 3;
+      if (round === 0) {
+        assert.match(JSON.parse(previous[3]!.content).error, /non-empty text reply/);
+        assert.match(JSON.parse(previous[4]!.content).error, /non-empty message/);
+      }
+      if (round > 0 && round <= 30) assert.deepEqual(previous.slice(-3).map(({ content }) => JSON.parse(content)), ids.map((id, seat) => ({ id, status: 'replied', turn: round, reply: `${seat}:${round}:reply` })));
+      if (round < 30) return tools(ids.map((_, seat) => send(seat, `${seat}:${round + 1}:message`)));
+      if (round === 30) return tools([{ action: 'close', id: ids[0] }, send(0, 'after close')]);
+      assert.deepEqual(JSON.parse(previous.at(-2)!.content), { id: ids[0], status: 'closed', turns: 30 });
+      assert.match(JSON.parse(previous.at(-1)!.content).error, /Unknown or closed dialog/);
+      return reply('90 decisions');
+    },
+  };
+  const chat = async (id: string) => {
+    await runtime.handleChat({ type: 'CHAT', request_id: id, workspace, messages: [{ role: 'user', content: 'Run three separate roles.' }] } as never);
+    const events = bufferedChatEvents(runtime, id);
+    assert.equal(events.find((event) => event.type === 'CHAT_ERROR'), undefined);
+    return events.find((event) => event.type === 'CHAT_REPLY')?.payload.content;
+  };
+  assert.equal(await chat('dialogs'), '90 decisions');
+  assert.equal(new Set(ids).size, 3);
+  assert.deepEqual(turns, [30, 30, 30]);
+  assert.equal(await chat('dialogs-other'), 'isolated');
+});
+
 test('dependencies wait without taking a slot, failed prerequisites block, and takeover preserves failure', async (t) => {
   let parentRound = 0;
   let finishedRoot = false;

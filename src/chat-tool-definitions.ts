@@ -42,6 +42,9 @@ const searchOptions = { path: filePath, limit: { type: 'integer', minimum: 1, ma
 const processId = { ...string, description: 'Exact id returned in this execution, not a system PID.' };
 export const LIST_AGENTS_TOOL = chatTool('list_agents', 'List background agents in this chat request and their queue/run status. Agents are not shared between requests.');
 export const READ_AGENT_TOOL = chatTool('read_agent', 'Read a background agent; set wait=true when its result is needed instead of polling. Inspect artifacts before accepting a completed report.', { id: string, wait: { type: 'boolean' } }, ['id']);
+export const AGENT_DIALOG_TOOL = chatTool('agent_dialog', 'Keep the same tool-free child agent across multiple rounds in this request. Open with role, then send each new turn with id and message and wait for its reply. Close with id when finished. Fields not used by the selected action are ignored. Only that child sees its role, its own messages and its past replies; send only information it should see. Use this for live participants rather than asking once for a policy and acting for them.', {
+  action: { ...string, enum: ['open', 'send', 'close'] }, role: string, id: string, message: string,
+}, ['action']);
 export const TAKE_OVER_AGENT_TOOL = chatTool('take_over_agent', 'Record that the parent is taking responsibility for an unsuccessful delegation in this request. Does not change the child result or grant permissions. Verify partial changes before editing.', { id: string, reason: string }, ['id', 'reason']);
 export const TASK_TOOL = chatTool('task', 'Submit a bounded background sub-agent. It queues automatically when capacity is full. Use depends_on for prerequisites; validate their artifacts in the dependent task. Write and general follow the existing approval rules.', {
   task: string, tools: { ...string, description: 'Optional MCP capability query for general mode only.' }, ...DELEGATE_BRIEF_PROPERTIES,
